@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, redirect, render_template_string, request, url_for
+from flask import Flask, redirect, render_template_string, request, send_file, url_for
 
 try:
     import openpyxl
@@ -26,6 +26,7 @@ EXCEL_FILE = BASE_DIR / "upwork_jobs.xlsx"
 JOBS_JSON_FILE = BASE_DIR / "jobs.json"
 FILTERS_FILE = BASE_DIR / "filters.json"
 EXAMPLES_FILE = BASE_DIR / "proposal_examples.json"
+BATCH_FILE = BASE_DIR / "latest_batch.json"
 
 EXCEL_HEADERS = [
     "id",
@@ -241,10 +242,6 @@ def load_jobs() -> list[dict[str, Any]]:
         return _read_legacy_json_jobs()
 
     if not EXCEL_FILE.exists():
-        legacy = _read_legacy_json_jobs()
-        if legacy:
-            save_jobs(legacy)
-            return legacy
         save_jobs([])
         return []
 
@@ -267,7 +264,7 @@ def load_jobs() -> list[dict[str, Any]]:
             jobs.append(_normalize_job_record(item, idx))
         return jobs
     except Exception:
-        return _read_legacy_json_jobs()
+        return []
 
 
 def save_jobs(jobs: list[dict[str, Any]]) -> None:
@@ -306,6 +303,35 @@ def save_jobs(jobs: list[dict[str, Any]]) -> None:
         ws.append(row_values)
 
     wb.save(EXCEL_FILE)
+
+
+def load_batch_ids() -> list[str] | None:
+    """Returns list of job IDs from the most recent bulk paste, or None if no batch has been set."""
+    if not BATCH_FILE.exists():
+        return None
+    try:
+        with BATCH_FILE.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("job_ids"), list):
+            return [str(x).strip() for x in data["job_ids"] if str(x).strip()]
+    except (json.JSONDecodeError, OSError):
+        pass
+    return None
+
+
+def save_batch_ids(job_ids: list[str]) -> None:
+    with BATCH_FILE.open("w", encoding="utf-8") as f:
+        json.dump({"job_ids": list(dict.fromkeys(str(x).strip() for x in job_ids if str(x).strip()))}, f, indent=2)
+
+
+def get_active_batch_jobs(all_jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Returns only the jobs from the most recent bulk paste so prior pastes do not re-appear."""
+    batch_ids = load_batch_ids()
+    if batch_ids is None:
+        return []
+    id_set = set(batch_ids)
+    by_id = {str(j.get("id")): j for j in all_jobs}
+    return [by_id[jid] for jid in batch_ids if jid in id_set and jid in by_id]
 
 
 def load_filters() -> dict[str, str]:
@@ -551,7 +577,7 @@ def parse_bulk_jobs_text(bulk_text: str) -> list[dict[str, Any]]:
         budget = None
         if hourly_rate is None:
             budget_match = re.search(
-                r"(?:Est\.\s*budget|Budget|Fixed(?:-|\s)price)[^\d$]*\$\s*(\d+(?:,\d{3})*(?:\.\d+)?)",
+                r"(?:Est\.\s*budget|Budget|Fixed(?:-|\s)price)[^\d\$]*\$\s*(\d+(?:,\d{3})*(?:\.\d+)?)",
                 block,
                 re.IGNORECASE,
             )
@@ -610,35 +636,30 @@ def parse_bulk_jobs_text(bulk_text: str) -> list[dict[str, Any]]:
     return unique_batch
 
 
-def append_bulk_jobs(bulk_text: str) -> tuple[int, int]:
+def replace_active_batch_jobs(bulk_text: str) -> tuple[int, list[str]]:
+    """
+    Parses the newly pasted jobs, merges unique records into upwork_jobs.xlsx for history,
+    and sets latest_batch.json to ONLY this pasted batch so previous jobs do not re-display.
+    """
     parsed_jobs = parse_bulk_jobs_text(bulk_text)
     if not parsed_jobs:
-        return (0, 0)
+        save_batch_ids([])
+        return (0, [])
 
     existing = load_jobs()
-    existing_ids = {str(j.get("id")) for j in existing}
-    existing_fingerprints = {
-        hashlib.md5(
-            f"{re.sub(r'\\s+', ' ', str(j.get('title') or '').strip().lower())}|{re.sub(r'\\s+', ' ', str(j.get('description') or '').strip().lower())[:140]}".encode("utf-8")
-        ).hexdigest()[:12]
-        for j in existing
-    }
+    existing_by_id = {str(j.get("id")): dict(j) for j in existing}
+    batch_ids: list[str] = []
 
-    added = 0
     for idx, job in enumerate(parsed_jobs):
         norm = _normalize_job_record(job, idx)
-        fp = hashlib.md5(
-            f"{re.sub(r'\\s+', ' ', norm['title'].lower())}|{re.sub(r'\\s+', ' ', norm['description'].lower())[:140]}".encode("utf-8")
-        ).hexdigest()[:12]
-        if str(norm["id"]) not in existing_ids and fp not in existing_fingerprints:
-            existing.append(norm)
-            existing_ids.add(str(norm["id"]))
-            existing_fingerprints.add(fp)
-            added += 1
+        jid = str(norm["id"])
+        batch_ids.append(jid)
+        if jid not in existing_by_id:
+            existing_by_id[jid] = norm
 
-    if added > 0:
-        save_jobs(existing)
-    return (len(parsed_jobs), added)
+    save_jobs(list(existing_by_id.values()))
+    save_batch_ids(batch_ids)
+    return (len(batch_ids), batch_ids)
 
 
 def _heuristic_prospect_score(job: dict[str, Any], accepted_jobs: list[dict[str, Any]]) -> tuple[int, str]:
@@ -689,11 +710,19 @@ def _heuristic_prospect_score(job: dict[str, Any], accepted_jobs: list[dict[str,
     return score, f"{tier}|{reason_text}"
 
 
-def score_jobs_with_gemini(all_jobs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+def score_jobs_with_gemini(
+    all_jobs: list[dict[str, Any]],
+    target_ids: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], str]:
     accepted_jobs = [j for j in all_jobs if _parse_bool(j.get("accepted"))]
+    candidates = (
+        [j for j in all_jobs if str(j.get("id")) in target_ids]
+        if target_ids is not None
+        else all_jobs
+    )
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
 
-    if api_key and genai is not None and types is not None and all_jobs:
+    if api_key and genai is not None and types is not None and candidates:
         try:
             accepted_summaries = [
                 {
@@ -723,7 +752,7 @@ def score_jobs_with_gemini(all_jobs: list[dict[str, Any]]) -> tuple[list[dict[st
                     "posted_label": j.get("posted_label", ""),
                     "description": str(j.get("description", ""))[:260],
                 }
-                for j in all_jobs[:60]
+                for j in candidates[:60]
             ]
 
             prompt = (
@@ -760,627 +789,3 @@ def score_jobs_with_gemini(all_jobs: list[dict[str, Any]]) -> tuple[list[dict[st
                         score_map[jid] = {"score": sc, "tier": tier, "reason": reason}
 
                 updated: list[dict[str, Any]] = []
-                for job in all_jobs:
-                    item = dict(job)
-                    jid = str(item.get("id"))
-                    if jid in score_map:
-                        item["prospect_score"] = score_map[jid]["score"]
-                        item["prospect_tier"] = score_map[jid]["tier"]
-                        item["prospect_reason"] = score_map[jid]["reason"]
-                    else:
-                        sc, packed = _heuristic_prospect_score(item, accepted_jobs)
-                        tier, reason = packed.split("|", 1)
-                        item["prospect_score"] = sc
-                        item["prospect_tier"] = tier
-                        item["prospect_reason"] = reason
-                    updated.append(item)
-
-                save_jobs(updated)
-                return updated, f"Gemini scored {len(score_map)} job(s) using {len(accepted_jobs)} accepted reference job(s)."
-        except Exception as exc:
-            fallback_msg = f"Gemini scoring fallback used ({exc})."
-        else:
-            fallback_msg = "Gemini returned non-JSON format; heuristic scoring applied."
-    else:
-        fallback_msg = "Heuristic prospect scoring applied (set GEMINI_API_KEY for AI scoring)."
-
-    updated_fallback: list[dict[str, Any]] = []
-    for job in all_jobs:
-        item = dict(job)
-        sc, packed = _heuristic_prospect_score(item, accepted_jobs)
-        tier, reason = packed.split("|", 1)
-        item["prospect_score"] = sc
-        item["prospect_tier"] = tier
-        item["prospect_reason"] = reason
-        updated_fallback.append(item)
-    save_jobs(updated_fallback)
-    return updated_fallback, fallback_msg
-
-
-def _load_proposal_examples() -> str:
-    if not EXAMPLES_FILE.exists():
-        return ""
-    try:
-        with EXAMPLES_FILE.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-        return json.dumps(data, indent=2, ensure_ascii=False)[:3000]
-    except (json.JSONDecodeError, OSError):
-        return ""
-
-
-def generate_proposal_text(job: dict[str, Any]) -> str:
-    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
-    if not api_key:
-        raise RuntimeError(
-            'GEMINI_API_KEY is not set. Run: $env:GEMINI_API_KEY="your_key" in PowerShell and restart app.py.'
-        )
-    if genai is None or types is None:
-        raise RuntimeError("google-genai is not installed. Run: pip install --upgrade google-genai")
-
-    examples_text = _load_proposal_examples()
-    job_details = (
-        f"Title: {job.get('title', 'N/A')}\n"
-        f"Location: {job.get('location', 'N/A')}\n"
-        f"Fixed Budget: {job.get('budget', 'N/A')}\n"
-        f"Hourly Rate: {job.get('hourly_rate', 'N/A')}\n"
-        f"Client Spend: {job.get('client_spend', 'N/A')}\n"
-        f"Proposals: {job.get('proposals', 'N/A')}\n"
-        f"Description: {job.get('description', '')}"
-    )
-
-    prompt = (
-        "Write a concise, tailored Upwork proposal for this job.\n"
-        "Focus on structure, visual clarity, and practical deliverables.\n"
-        "Include 2 short bullet points on approach and a clear call to action.\n\n"
-        f"Job Details:\n{job_details}\n"
-    )
-    if examples_text:
-        prompt += f"\nReference Examples:\n{examples_text}\n"
-
-    client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction="You are a skilled presentation and visual designer writing clear, concise Upwork proposals.",
-            temperature=0.5,
-        ),
-    )
-    return (response.text or "").strip()
-
-
-FEED_TEMPLATE = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <title>Upwork Team Job Filter &amp; Gemini Proposal Studio</title>
-  <style>
-    body { font-family: Arial, sans-serif; margin: 24px; background: #0b1120; color: #e2e8f0; }
-    .header { max-width: 1360px; margin: 0 auto 20px auto; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-    .badge { background: #14532d; color: #86efac; font-size: 12px; padding: 4px 10px; border-radius: 999px; margin-left: 10px; }
-    .nav-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-    .btn-nav {
-      background: #1e293b; color: #f8fafc; border: 1px solid #334155; padding: 8px 14px;
-      border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 13px; cursor: pointer;
-    }
-    .btn-nav:hover { background: #334155; }
-    .layout { display: grid; grid-template-columns: 340px 1fr; gap: 24px; max-width: 1360px; margin: 0 auto; align-items: start; }
-    .panel { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
-    h3, h4 { margin-top: 0; color: #f8fafc; }
-    .field { margin-bottom: 12px; }
-    .field label { display: block; font-size: 12px; font-weight: 600; color: #cbd5e1; margin-bottom: 4px; }
-    .range-row { display: flex; gap: 8px; align-items: center; }
-    input, select, textarea {
-      width: 100%; padding: 8px 10px; border: 1px solid #374151;
-      background: #0b1120; color: #f8fafc; border-radius: 8px; box-sizing: border-box; font-size: 13px;
-    }
-    textarea { min-height: 110px; resize: vertical; }
-    .btn-green {
-      background: #16a34a; color: #fff; border: none; padding: 10px 14px;
-      border-radius: 8px; cursor: pointer; font-weight: 600; width: 100%;
-    }
-    .btn-blue {
-      background: #2563eb; color: #fff; border: none; padding: 8px 14px;
-      border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
-    }
-    .btn-accept {
-      background: #0d9488; color: #fff; border: none; padding: 8px 12px;
-      border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
-    }
-    .btn-accepted {
-      background: #15803d; color: #dcfce7; border: 1px solid #4ade80; padding: 8px 12px;
-      border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
-    }
-    .btn-clear {
-      background: #334155; color: #f8fafc; border: none; padding: 8px 12px;
-      border-radius: 8px; cursor: pointer; font-weight: 600; width: 100%; margin-top: 8px;
-    }
-    .top-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
-    .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
-    .tab-link {
-      padding: 8px 14px; border-radius: 8px; text-decoration: none; font-size: 13px; font-weight: 600;
-      background: #111827; color: #cbd5e1; border: 1px solid #1f2937;
-    }
-    .tab-link.active { background: #2563eb; color: #ffffff; border-color: #3b82f6; }
-    .sort-box { display: flex; align-items: center; gap: 8px; }
-    .sort-box select { width: auto; min-width: 220px; }
-    .job-card { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 16px; margin-bottom: 14px; }
-    .job-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
-    .card-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-    .meta { font-size: 13px; color: #94a3b8; margin: 8px 0; display: flex; flex-wrap: wrap; gap: 14px; }
-    .desc { font-size: 13px; color: #cbd5e1; line-height: 1.45; margin: 10px 0; }
-    .tag { display: inline-block; background: #1e3a8a; color: #bfdbfe; font-size: 12px; padding: 3px 8px; border-radius: 999px; margin-right: 6px; margin-top: 4px; }
-    .fit-pill { display: inline-block; font-size: 12px; padding: 3px 9px; border-radius: 999px; font-weight: 600; }
-    .fit-high { background: #14532d; color: #86efac; }
-    .fit-low { background: #422006; color: #fde047; }
-    .status { font-size: 12px; color: #4ade80; margin-top: 8px; }
-    .err { font-size: 12px; color: #fca5a5; background: #450a0a; border: 1px solid #991b1b; padding: 10px; border-radius: 8px; margin-bottom: 12px; }
-    .proposal-box {
-      margin-top: 12px; background: #0b1120; border: 1px solid #334155;
-      border-radius: 8px; padding: 12px; white-space: pre-wrap; font-size: 13px; color: #e2e8f0;
-    }
-    .hint { font-size: 11px; color: #94a3b8; margin-top: 4px; }
-  </style>
-</head>
-<body>
-  <div class="header">
-    <div>
-      <h2 style="margin:0; display:inline-block;">Upwork Filtered Job Feed</h2>
-      <span class="badge">Excel Storage + Accept Fit + Gemini Prospect Tabs</span>
-    </div>
-    <div class="nav-actions">
-      <a class="btn-nav" href="{{ url_for('dashboard_page') }}">Dashboard</a>
-      <form method="post" action="{{ url_for('analyze_prospects_route') }}" style="margin:0;">
-        <input type="hidden" name="tab" value="{{ active_tab }}" />
-        <button class="btn-nav" type="submit">Refresh Gemini Fit Scores</button>
-      </form>
-    </div>
-  </div>
-
-  <div class="layout">
-    <div>
-      <form class="panel" method="post" action="{{ url_for('save_filters_route') }}">
-        <h3>1. Your Filters</h3>
-
-        <div class="field">
-          <label for="include_keywords">Include Keywords (comma-separated)</label>
-          <input id="include_keywords" name="include_keywords" type="text" value="{{ cfg.include_keywords }}" placeholder="Enter keywords..." />
-        </div>
-
-        <div class="field">
-          <label for="exclude_words">Exclude Words (comma-separated)</label>
-          <input id="exclude_words" name="exclude_words" type="text" value="{{ cfg.exclude_words }}" placeholder="Enter words to exclude..." />
-        </div>
-
-        <div class="field">
-          <label>Hourly Rate ($/hr) — applies to Hourly jobs</label>
-          <div class="range-row">
-            <input name="min_hourly_rate" type="number" step="1" min="0" value="{{ cfg.min_hourly_rate }}" placeholder="Min $/hr" />
-            <span>-</span>
-            <input name="max_hourly_rate" type="number" step="1" min="0" value="{{ cfg.max_hourly_rate }}" placeholder="Max $/hr" />
-          </div>
-        </div>
-
-        <div class="field">
-          <label>Fixed Budget ($ USD) — applies to Fixed jobs</label>
-          <div class="range-row">
-            <input name="min_budget" type="number" step="1" min="0" value="{{ cfg.min_budget }}" placeholder="Min $" />
-            <span>-</span>
-            <input name="max_budget" type="number" step="1" min="0" value="{{ cfg.max_budget }}" placeholder="Max $" />
-          </div>
-          <div class="hint">Hourly and fixed budget filters are evaluated separately by job payment type.</div>
-        </div>
-
-        <div class="field">
-          <label for="min_client_spend">Min Client Spendings ($ USD)</label>
-          <input id="min_client_spend" name="min_client_spend" type="number" step="1" min="0" value="{{ cfg.min_client_spend }}" placeholder="Enter min spend..." />
-        </div>
-
-        <div class="field">
-          <label for="client_locations">Client Locations (comma-separated)</label>
-          <input id="client_locations" name="client_locations" type="text" value="{{ cfg.client_locations }}" placeholder="Enter locations..." />
-        </div>
-
-        <div class="field">
-          <label>Connects Needed (Range)</label>
-          <div class="range-row">
-            <input name="min_connects" type="number" step="1" min="0" value="{{ cfg.min_connects }}" placeholder="Min" />
-            <span>-</span>
-            <input name="max_connects" type="number" step="1" min="0" value="{{ cfg.max_connects }}" placeholder="Max" />
-          </div>
-        </div>
-
-        <input type="hidden" name="sort_by" value="{{ cfg.sort_by }}" />
-        <input type="hidden" name="tab" value="{{ active_tab }}" />
-        <button class="btn-green" type="submit">Save Filters &amp; Apply</button>
-        <button class="btn-clear" type="submit" name="clear_filters" value="1">Clear All Filters</button>
-        {% if saved_msg %}
-          <div class="status">{{ saved_msg }}</div>
-        {% endif %}
-      </form>
-
-      <form class="panel" method="post" action="{{ url_for('bulk_paste_route') }}">
-        <h3>2. Bulk Paste Jobs</h3>
-        <div class="field">
-          <label for="bulk_text">Paste copied Upwork job listings here</label>
-          <textarea id="bulk_text" name="bulk_text" placeholder="Paste job postings here..."></textarea>
-        </div>
-        <button class="btn-blue" type="submit" style="width:100%;">Import Bulk Pasted Jobs</button>
-        {% if bulk_msg %}
-          <div class="status">{{ bulk_msg }}</div>
-        {% endif %}
-      </form>
-    </div>
-
-    <div>
-      {% if not api_key_set %}
-        <div class="err">
-          GEMINI_API_KEY is not set. Run: <code>$env:GEMINI_API_KEY="your_key"</code> in PowerShell and restart app.py.
-        </div>
-      {% endif %}
-      {% if error_msg %}
-        <div class="err">{{ error_msg }}</div>
-      {% endif %}
-      {% if ai_msg %}
-        <div class="status" style="margin-bottom:12px;">{{ ai_msg }}</div>
-      {% endif %}
-
-      <div class="tabs">
-        <a class="tab-link {% if active_tab == 'all' %}active{% endif %}" href="{{ url_for('index', tab='all') }}">
-          All Filtered ({{ all_filtered_count }})
-        </a>
-        <a class="tab-link {% if active_tab == 'high_prospect' %}active{% endif %}" href="{{ url_for('index', tab='high_prospect') }}">
-          High Prospect ({{ high_count }})
-        </a>
-        <a class="tab-link {% if active_tab == 'low_prospect' %}active{% endif %}" href="{{ url_for('index', tab='low_prospect') }}">
-          Low Prospect — Don't Miss ({{ low_count }})
-        </a>
-      </div>
-
-      <div class="panel top-bar">
-        <div>
-          <strong>{{ jobs|length }}</strong> shown in tab
-          <span style="color:#94a3b8; font-size:13px;">
-            ({{ all_filtered_count }} filtered from {{ total_jobs }} pasted in Excel | {{ accepted_count }} accepted)
-          </span>
-        </div>
-
-        <form class="sort-box" method="post" action="{{ url_for('save_filters_route') }}">
-          {% for k, v in cfg.items() %}
-            {% if k != 'sort_by' %}
-              <input type="hidden" name="{{ k }}" value="{{ v }}" />
-            {% endif %}
-          {% endfor %}
-          <input type="hidden" name="tab" value="{{ active_tab }}" />
-          <label for="sort_by"><strong>Sort by:</strong></label>
-          <select id="sort_by" name="sort_by" onchange="this.form.submit()">
-            <option value="posted_newest" {% if cfg.sort_by == 'posted_newest' %}selected{% endif %}>Posted Time: Newest First</option>
-            <option value="posted_oldest" {% if cfg.sort_by == 'posted_oldest' %}selected{% endif %}>Posted Time: Oldest First</option>
-            <option value="proposals_low" {% if cfg.sort_by == 'proposals_low' %}selected{% endif %}>Proposals: Low to High</option>
-            <option value="proposals_high" {% if cfg.sort_by == 'proposals_high' %}selected{% endif %}>Proposals: High to Low</option>
-          </select>
-        </form>
-      </div>
-
-      {% for job in jobs %}
-        <div class="job-card">
-          <div class="job-top">
-            <div>
-              <h4>{{ job.title }}</h4>
-              {% if job.get('prospect_score') is not none %}
-                <span class="fit-pill {% if job.get('prospect_tier') == 'high_prospect' %}fit-high{% else %}fit-low{% endif %}">
-                  Fit Score: {{ job.get('prospect_score') }}/100 ({{ 'High Prospect' if job.get('prospect_tier') == 'high_prospect' else 'Low Prospect' }})
-                </span>
-                {% if job.get('prospect_reason') %}
-                  <span style="font-size:12px; color:#94a3b8; margin-left:6px;">{{ job.get('prospect_reason') }}</span>
-                {% endif %}
-              {% endif %}
-            </div>
-
-            <div class="card-actions">
-              <form method="post" action="{{ url_for('toggle_accept_job_route') }}" style="margin:0;">
-                <input type="hidden" name="job_id" value="{{ job.id }}" />
-                <input type="hidden" name="tab" value="{{ active_tab }}" />
-                <button class="{% if job.get('accepted') %}btn-accepted{% else %}btn-accept{% endif %}" type="submit">
-                  {% if job.get('accepted') %}Accepted (Perfect Fit){% else %}Accept Job{% endif %}
-                </button>
-              </form>
-
-              <form method="post" action="{{ url_for('generate_proposal_route') }}" style="margin:0;">
-                <input type="hidden" name="job_id" value="{{ job.id }}" />
-                <input type="hidden" name="tab" value="{{ active_tab }}" />
-                <button class="btn-blue" type="submit">Generate Proposal with Gemini</button>
-              </form>
-            </div>
-          </div>
-
-          <div class="meta">
-            <span><strong>Posted:</strong> {{ job.get('posted_label') or (job._posted_mins ~ ' mins ago') }}</span>
-            {% if job.get('budget') is not none %}
-              <span><strong>Fixed Budget:</strong> ${{ job.budget }}</span>
-            {% endif %}
-            {% if job.get('hourly_rate') is not none %}
-              <span><strong>Hourly:</strong> ${{ job.hourly_rate }}/hr</span>
-            {% endif %}
-            <span><strong>Client Spend:</strong> ${{ "{:,.0f}".format(job._spend_num) }}</span>
-            <span><strong>Proposals:</strong> {{ job.get('proposals', 0) }}</span>
-            <span><strong>Location:</strong> {{ job.get('location', 'Unknown') }}</span>
-            <span><strong>Connects:</strong> {{ job.get('connects') if job.get('connects') is not none else 'N/A' }}</span>
-          </div>
-
-          {% if job.get('description') %}
-            <div class="desc">{{ job.description }}</div>
-          {% endif %}
-
-          {% if job.get('skills') %}
-            <div>
-              {% for skill in job.skills %}
-                <span class="tag">{{ skill }}</span>
-              {% endfor %}
-            </div>
-          {% endif %}
-
-          {% if (generated_job_id == job.id and proposal_text) or job.get('proposal_draft') %}
-            <div class="proposal-box">{{ proposal_text if generated_job_id == job.id and proposal_text else job.get('proposal_draft') }}</div>
-          {% endif %}
-        </div>
-      {% else %}
-        <div class="panel">No jobs match your current filters and tab selection.</div>
-      {% endfor %}
-    </div>
-  </div>
-</body>
-</html>
-"""
-
-
-DASHBOARD_TEMPLATE = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <title>Team Pipeline Dashboard</title>
-  <style>
-    body { font-family: Arial, sans-serif; margin: 24px; background: #0b1120; color: #e2e8f0; }
-    .container { max-width: 1200px; margin: 0 auto; }
-    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 12px; }
-    .btn-nav {
-      background: #2563eb; color: #fff; border: none; padding: 9px 15px;
-      border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 13px;
-    }
-    .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-bottom: 24px; }
-    .stat-card { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 20px; }
-    .stat-label { font-size: 13px; color: #94a3b8; margin-bottom: 8px; }
-    .stat-value { font-size: 32px; font-weight: 700; color: #f8fafc; }
-    .panel { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 18px; }
-    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
-    th, td { text-align: left; padding: 10px; border-bottom: 1px solid #1f2937; }
-    th { color: #94a3b8; }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <div class="header">
-      <h2 style="margin:0;">Upwork Pipeline Dashboard</h2>
-      <a class="btn-nav" href="{{ url_for('index') }}">Back to Job Feed</a>
-    </div>
-
-    <div class="stats-grid">
-      <div class="stat-card">
-        <div class="stat-label">Jobs Pasted (Stored in Excel)</div>
-        <div class="stat-value">{{ total_pasted }}</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">Jobs Filtered (Current Match)</div>
-        <div class="stat-value">{{ total_filtered }}</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">Jobs Accepted (Perfect Fit)</div>
-        <div class="stat-value">{{ total_accepted }}</div>
-      </div>
-    </div>
-
-    <div class="panel">
-      <h3 style="margin-top:0;">Accepted Jobs ({{ accepted_jobs|length }})</h3>
-      {% if accepted_jobs %}
-        <table>
-          <thead>
-            <tr>
-              <th>Title</th>
-              <th>Location</th>
-              <th>Type / Rate or Budget</th>
-              <th>Client Spend</th>
-              <th>Fit Score</th>
-            </tr>
-          </thead>
-          <tbody>
-            {% for j in accepted_jobs %}
-              <tr>
-                <td><strong>{{ j.title }}</strong></td>
-                <td>{{ j.location }}</td>
-                <td>
-                  {% if j.hourly_rate is not none %}
-                    Hourly: ${{ j.hourly_rate }}/hr
-                  {% elif j.budget is not none %}
-                    Fixed: ${{ j.budget }}
-                  {% else %}
-                    N/A
-                  {% endif %}
-                </td>
-                <td>${{ "{:,.0f}".format(j.client_spend or 0) }}</td>
-                <td>{{ j.prospect_score if j.prospect_score is not none else 'N/A' }}</td>
-              </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-      {% else %}
-        <p style="color:#94a3b8; margin-bottom:0;">No jobs marked as accepted yet. Click "Accept Job" on any job in the feed.</p>
-      {% endif %}
-    </div>
-  </div>
-</body>
-</html>
-"""
-
-
-def _render_feed(
-    *,
-    active_tab: str = "all",
-    saved_msg: str = "",
-    bulk_msg: str = "",
-    error_msg: str = "",
-    ai_msg: str = "",
-    generated_job_id: str | None = None,
-    proposal_text: str | None = None,
-):
-    if active_tab not in ALLOWED_TABS:
-        active_tab = "all"
-
-    cfg = load_filters()
-    all_jobs = load_jobs()
-    filtered_jobs = filter_and_sort_jobs(all_jobs, cfg)
-
-    high_jobs = [j for j in filtered_jobs if (j.get("prospect_tier") == "high_prospect") or ((j.get("prospect_score") or 0) >= 60)]
-    low_jobs = [j for j in filtered_jobs if j not in high_jobs]
-
-    if active_tab == "high_prospect":
-        displayed_jobs = sorted(high_jobs, key=lambda j: (j.get("prospect_score") or 0), reverse=True)
-    elif active_tab == "low_prospect":
-        displayed_jobs = sorted(low_jobs, key=lambda j: (j.get("prospect_score") or 0), reverse=False)
-    else:
-        displayed_jobs = filtered_jobs
-
-    accepted_count = sum(1 for j in all_jobs if _parse_bool(j.get("accepted")))
-    api_key_set = bool((os.environ.get("GEMINI_API_KEY") or "").strip())
-
-    return render_template_string(
-        FEED_TEMPLATE,
-        cfg=cfg,
-        jobs=displayed_jobs,
-        total_jobs=len(all_jobs),
-        all_filtered_count=len(filtered_jobs),
-        high_count=len(high_jobs),
-        low_count=len(low_jobs),
-        accepted_count=accepted_count,
-        active_tab=active_tab,
-        saved_msg=saved_msg,
-        bulk_msg=bulk_msg,
-        error_msg=error_msg,
-        ai_msg=ai_msg,
-        api_key_set=api_key_set,
-        generated_job_id=generated_job_id,
-        proposal_text=proposal_text,
-    )
-
-
-@app.route("/", methods=["GET"])
-def index():
-    tab = (request.args.get("tab") or "all").strip().lower()
-    saved_msg = "Filters & sort order saved." if request.args.get("saved") == "1" else ""
-    parsed_cnt = request.args.get("parsed")
-    added_cnt = request.args.get("added")
-    bulk_msg = ""
-    if parsed_cnt is not None and added_cnt is not None:
-        bulk_msg = f"Detected {parsed_cnt} pasted job(s); added {added_cnt} new unique job(s) to upwork_jobs.xlsx."
-    error_msg = request.args.get("error") or ""
-    ai_msg = request.args.get("ai_msg") or ""
-    return _render_feed(active_tab=tab, saved_msg=saved_msg, bulk_msg=bulk_msg, error_msg=error_msg, ai_msg=ai_msg)
-
-
-@app.route("/dashboard", methods=["GET"])
-def dashboard_page():
-    cfg = load_filters()
-    all_jobs = load_jobs()
-    filtered_jobs = filter_and_sort_jobs(all_jobs, cfg)
-    accepted_jobs = [j for j in all_jobs if _parse_bool(j.get("accepted"))]
-    return render_template_string(
-        DASHBOARD_TEMPLATE,
-        total_pasted=len(all_jobs),
-        total_filtered=len(filtered_jobs),
-        total_accepted=len(accepted_jobs),
-        accepted_jobs=accepted_jobs,
-    )
-
-
-@app.route("/save-filters", methods=["POST"])
-def save_filters_route():
-    tab = (request.form.get("tab") or "all").strip().lower()
-    if request.form.get("clear_filters") == "1":
-        current_sort = load_filters().get("sort_by", "posted_newest")
-        cleared = dict(EMPTY_FILTERS)
-        cleared["sort_by"] = current_sort
-        save_filters(cleared)
-        return redirect(url_for("index", saved="1", tab=tab))
-
-    current = load_filters()
-    for key in EMPTY_FILTERS:
-        if key in request.form:
-            current[key] = request.form.get(key, "")
-    save_filters(current)
-    return redirect(url_for("index", saved="1", tab=tab))
-
-
-@app.route("/bulk-paste", methods=["POST"])
-def bulk_paste_route():
-    bulk_text = request.form.get("bulk_text", "")
-    parsed_cnt, added_cnt = append_bulk_jobs(bulk_text)
-    return redirect(url_for("index", parsed=str(parsed_cnt), added=str(added_cnt)))
-
-
-@app.route("/accept-job", methods=["POST"])
-def toggle_accept_job_route():
-    job_id = (request.form.get("job_id") or "").strip()
-    tab = (request.form.get("tab") or "all").strip().lower()
-    all_jobs = load_jobs()
-    for job in all_jobs:
-        if str(job.get("id")) == job_id:
-            job["accepted"] = not _parse_bool(job.get("accepted"))
-            break
-    save_jobs(all_jobs)
-    updated_jobs, ai_msg = score_jobs_with_gemini(all_jobs)
-    save_jobs(updated_jobs)
-    return redirect(url_for("index", tab=tab, ai_msg=ai_msg))
-
-
-@app.route("/analyze-prospects", methods=["POST"])
-def analyze_prospects_route():
-    tab = (request.form.get("tab") or "all").strip().lower()
-    all_jobs = load_jobs()
-    updated_jobs, ai_msg = score_jobs_with_gemini(all_jobs)
-    save_jobs(updated_jobs)
-    return redirect(url_for("index", tab=tab, ai_msg=ai_msg))
-
-
-@app.route("/generate-proposal", methods=["POST"])
-@app.route("/generate-proposal/<job_id>", methods=["POST"])
-def generate_proposal_route(job_id=None):
-    target_id = (job_id or request.form.get("job_id") or "").strip()
-    tab = (request.form.get("tab") or "all").strip().lower()
-    all_jobs = load_jobs()
-
-    target_job = next((j for j in all_jobs if str(j.get("id")) == target_id), None)
-    proposal_text = None
-    error_msg = ""
-
-    if target_job is None:
-        error_msg = "Selected job was not found."
-    else:
-        try:
-            proposal_text = generate_proposal_text(target_job)
-            target_job["proposal_draft"] = proposal_text
-            save_jobs(all_jobs)
-        except Exception as exc:
-            error_msg = str(exc)
-
-    return _render_feed(
-        active_tab=tab,
-        error_msg=error_msg,
-        generated_job_id=target_id,
-        proposal_text=proposal_text,
-    )
-
-
-if __name__ == "__main__":
-    print("Team Dashboard running at http://127.0.0.1:8000 (Leave this window open while using the app)")
-    app.run(host="127.0.0.1", port=8000, debug=True)
