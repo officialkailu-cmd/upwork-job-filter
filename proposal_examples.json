@@ -1,0 +1,13 @@
+{
+  "style_instructions": "Keep proposals concise, client-focused, and confident. Reference 1-2 specific details from the job post right away, explain how we solve the visual/presentation challenge clearly, and end with a short call to action.",
+  "samples": [
+    {
+      "job_posting": "Looking for a presentation designer to turn a rough 15-slide investor pitch deck into a clean, modern deck in PowerPoint and Figma.",
+      "custom_proposal": "Hi there — turning rough investor slides into a crisp, story-driven deck is right in our wheelhouse. We focus on clear visual hierarchy, clean data/layout structure, and editable PowerPoint/Figma files so your team can update numbers easily before pitching. Share your current deck and target timeline, and we can walk you through our approach on a quick first draft."
+    },
+    {
+      "job_posting": "Need a brand and company profile redesign for an industrial equipment supplier. Content is ready; need strong layout and visual polish.",
+      "custom_proposal": "Hello — since your core content is already ready, we can jump straight into structuring a sharp, authoritative company profile that highlights your divisions, capabilities, and credibility without clutter. We'll keep typography, spacing, and visual rhythm consistent across every page. Happy to take a look at your current draft and share how we'd structure the layout."
+    }
+  ]
+}
