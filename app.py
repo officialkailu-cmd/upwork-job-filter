@@ -6,7 +6,6 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus, urljoin
-from urllib.request import Request, urlopen
 
 from flask import Flask, redirect, render_template_string, request, send_file, url_for
 
@@ -59,6 +58,7 @@ EXCEL_HEADERS = [
     "posted_label",
     "skills",
     "accepted",
+    "disregarded",
     "prospect_score",
     "prospect_tier",
     "prospect_reason",
@@ -73,7 +73,7 @@ ALLOWED_SORTS = {
     "proposals_high",
 }
 
-ALLOWED_TABS = {"all", "high_prospect", "low_prospect", "hired"}
+ALLOWED_TABS = {"all", "high_prospect", "low_prospect", "hired", "disregarded"}
 
 EMPTY_FILTERS: dict[str, str] = {
     "include_keywords": "",
@@ -144,34 +144,6 @@ class _AnchorExtractor(HTMLParser):
             self._buf = []
 
 
-class _VisibleTextExtractor(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self._skip_depth = 0
-        self._chunks: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() in {"script", "style", "noscript"}:
-            self._skip_depth += 1
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag.lower() in {"script", "style", "noscript"} and self._skip_depth > 0:
-            self._skip_depth -= 1
-        elif tag.lower() in {"p", "div", "section", "article", "li", "br", "h1", "h2", "h3", "h4"}:
-            self._chunks.append("\n")
-
-    def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0:
-            cleaned = re.sub(r"\s+", " ", data).strip()
-            if cleaned:
-                self._chunks.append(cleaned + " ")
-
-    def text(self) -> str:
-        raw = "".join(self._chunks)
-        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()]
-        return "\n".join(line for line in lines if line)
-
-
 def _extract_html_job_links(bulk_html: str) -> list[tuple[str, str]]:
     if not bulk_html or not bulk_html.strip():
         return []
@@ -224,73 +196,6 @@ def _match_url_from_html_links(
     return None
 
 
-def _is_direct_job_url(url: str) -> bool:
-    u = (url or "").strip().lower()
-    return ("upwork.com/jobs/" in u) or bool(re.search(r"~0[12]\d{14,22}", u))
-
-
-def _fetch_job_page_details(job_url: str) -> dict[str, Any]:
-    if not _is_direct_job_url(job_url):
-        return {}
-
-    req = Request(
-        job_url,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-            ),
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-        },
-    )
-    try:
-        with urlopen(req, timeout=8) as resp:
-            html_bytes = resp.read(350_000)
-            html_str = html_bytes.decode("utf-8", errors="ignore")
-    except Exception:
-        return {}
-
-    parser = _VisibleTextExtractor()
-    try:
-        parser.feed(html_str)
-    except Exception:
-        return {}
-
-    page_text = parser.text()
-    if not page_text or len(page_text) < 40:
-        return {}
-
-    verified, member_since = _extract_payment_verification(page_text)
-    rating = _extract_client_rating(page_text)
-    spend_match = re.search(
-        r"\$\s*([\d,]+(?:\.\d+)?\s*[km]?\+?)\s*(?:spent|total spent)",
-        page_text,
-        re.IGNORECASE,
-    )
-    spend_val = _parse_spend_usd(spend_match.group(1)) if spend_match else None
-
-    loc_match = re.search(
-        r"(?:Location|Client location|Country)\s*[:\-]?\s*([A-Za-z][A-Za-z ,]{1,40})",
-        page_text,
-        re.IGNORECASE,
-    )
-    location = loc_match.group(1).strip() if loc_match else ""
-
-    lines = [ln.strip() for ln in page_text.splitlines() if len(ln.strip()) > 35]
-    long_desc = " ".join(lines[:4])[:1200] if lines else ""
-
-    return {
-        "page_text": page_text[:4000],
-        "payment_verified": verified,
-        "member_since": member_since,
-        "client_rating": rating,
-        "client_spend": spend_val,
-        "location": location,
-        "description": long_desc,
-    }
-
-
 def _stringify_value(val: Any) -> str:
     if val is None:
         return ""
@@ -329,7 +234,7 @@ def _parse_bool(val: Any) -> bool:
     if isinstance(val, (int, float)):
         return bool(val)
     if isinstance(val, str):
-        return val.strip().lower() in {"true", "yes", "1", "accepted", "hired", "verified"}
+        return val.strip().lower() in {"true", "yes", "1", "accepted", "hired", "verified", "disregarded"}
     return False
 
 
@@ -377,6 +282,58 @@ def _extract_payment_verification(block: str) -> tuple[bool, str]:
     return verified, member_since
 
 
+def _strip_metadata_from_scope(text: str) -> str:
+    if not text:
+        return ""
+    cleaned_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if any(
+            pat in low
+            for pat in (
+                "payment verified",
+                "payment unverified",
+                "verified payment",
+                "out of 5",
+                "total spent",
+                "spent",
+                "member since",
+                "proposals:",
+                "connects",
+                "posted ",
+                "est. budget",
+                "fixed price",
+                "fixed-price",
+                "hourly",
+                "entry level",
+                "intermediate",
+                "expert",
+                "client location",
+                "location:",
+                "country:",
+                "http://",
+                "https://",
+            )
+        ):
+            continue
+        cleaned_lines.append(line)
+
+    joined = " ".join(cleaned_lines)
+    joined = re.sub(r"https?://\S+", "", joined)
+    joined = re.sub(r"\$\s*[\d,]+(?:\.\d+)?\s*[km]?\+?\s*(?:spent|total spent)?", "", joined, flags=re.IGNORECASE)
+    joined = re.sub(r"\b[0-5](?:\.\d{1,2})?\s*(?:out of 5|/\s*5|stars?)\b", "", joined, flags=re.IGNORECASE)
+    joined = re.sub(r"\b(?:Payment\s+(?:Un)?Verified|Member\s+since\s+[A-Za-z0-9 ,]+)\b", "", joined, flags=re.IGNORECASE)
+    joined = re.sub(r"\b(?:Proposals?|Connects?)\s*[:\-]?\s*(?:Less\s+than\s+5|\d+(?:\s*(?:to|-)\s*\d+)?\+?)\b", "", joined, flags=re.IGNORECASE)
+    joined = re.sub(r"\b(?:Est\.\s*budget|Fixed(?:-|\s)price)\s*[:\-]?\s*\$[\d,]+(?:\.\d+)?\b", "", joined, flags=re.IGNORECASE)
+    joined = re.sub(r"\$\s*\d+(?:\.\d+)?\s*/\s*hr\b", "", joined, flags=re.IGNORECASE)
+    joined = re.sub(r"\b(?:Entry[\s-]?Level|Intermediate|Expert)\b", "", joined, flags=re.IGNORECASE)
+    joined = re.sub(r"\s{2,}", " ", joined).strip(" -|•,;")
+    return joined
+
+
 def _normalize_country(location: str) -> str:
     cleaned = (location or "").strip()
     if not cleaned or cleaned.lower() in {"unknown", "n/a", "remote", "not specified"}:
@@ -414,14 +371,14 @@ def _extract_project_type(text: str, job_type: str) -> str:
     return "Hourly Engagement" if job_type == "hourly" else "Fixed-Scope Project"
 
 
-def _build_job_summary(title: str, description: str) -> str:
-    clean_desc = re.sub(r"\s+", " ", (description or "").strip())
-    if not clean_desc:
-        return (title or "Upwork job posting").strip()
-    sentences = re.split(r"(?<=[.!?])\s+", clean_desc)
+def _build_work_summary(title: str, description: str) -> str:
+    clean_scope = _strip_metadata_from_scope(description) or re.sub(r"\s+", " ", (description or "").strip())
+    if not clean_scope:
+        return (title or "Not specified").strip()
+    sentences = re.split(r"(?<=[.!?])\s+", clean_scope)
     summary = " ".join(sentences[:2]).strip()
-    if len(summary) > 260:
-        summary = summary[:257].rsplit(" ", 1)[0].strip() + "..."
+    if len(summary) > 240:
+        summary = summary[:237].rsplit(" ", 1)[0].strip() + "..."
     return summary
 
 
@@ -445,7 +402,7 @@ def _compute_avg_hourly_rate(job: dict[str, Any]) -> str:
 
 def _proposal_sort_rank(val: Any) -> tuple[int, int]:
     raw = str(val or "").strip().lower().replace(",", "")
-    if not raw or raw in {"0", "none", "n/a"}:
+    if not raw or raw in {"0", "none", "n/a", "not specified"}:
         return (1, 0)
 
     if "less than 5" in raw or "< 5" in raw or "<5" in raw:
@@ -543,7 +500,7 @@ def _parse_posted_minutes(job: dict[str, Any]) -> int:
             return parsed
 
     label = str(job.get("posted_label") or job.get("posted_ago") or "").lower().strip()
-    if not label:
+    if not label or label == "not specified":
         return 999_999
 
     if "just now" in label or "moment" in label or "second" in label:
@@ -599,35 +556,39 @@ def _normalize_job_record(raw: dict[str, Any], idx: int = 0) -> dict[str, Any]:
     posted_mins = _parse_posted_minutes({**raw, "posted_label": posted_label})
 
     title = str(raw.get("title") or "").strip()
-    description = str(raw.get("description") or "").strip()
-    combined_text = f"{title} {description} {' '.join(skills_list)}"
+    raw_desc = str(raw.get("description") or "").strip()
+    clean_scope = _strip_metadata_from_scope(raw_desc) or raw_desc
+    combined_for_meta = f"{title} {raw_desc} {' '.join(skills_list)}"
 
     job_url = str(raw.get("job_url") or "").strip()
     if not job_url:
-        job_url = _extract_job_url(combined_text, title)
+        job_url = _extract_job_url(combined_for_meta, title)
 
-    inferred_hired, inferred_label = _extract_hires_info(combined_text)
+    inferred_hired, inferred_label = _extract_hires_info(combined_for_meta)
     has_hires = _parse_bool(raw.get("has_hires")) or inferred_hired
     hires_info = str(raw.get("hires_info") or "").strip() or (inferred_label if has_hires else "")
 
     location = str(raw.get("location") or "Not specified").strip() or "Not specified"
     client_country = str(raw.get("client_country") or "").strip() or _normalize_country(location)
-    experience_level = str(raw.get("experience_level") or "").strip() or _extract_experience_level(combined_text)
-    project_type = str(raw.get("project_type") or "").strip() or _extract_project_type(combined_text, job_type)
-    summary = str(raw.get("summary") or "").strip() or _build_job_summary(title, description)
+    experience_level = str(raw.get("experience_level") or "").strip() or _extract_experience_level(combined_for_meta)
+    project_type = str(raw.get("project_type") or "").strip() or _extract_project_type(combined_for_meta, job_type)
+    summary = str(raw.get("summary") or "").strip() or _build_work_summary(title, clean_scope)
 
-    inferred_verified, inferred_since = _extract_payment_verification(combined_text)
+    inferred_verified, inferred_since = _extract_payment_verification(combined_for_meta)
     payment_verified = _parse_bool(raw.get("payment_verified")) or inferred_verified
     raw_since = str(raw.get("member_since") or "").strip()
     member_since = raw_since if raw_since else inferred_since
 
     raw_rating = str(raw.get("client_rating") or "").strip()
-    client_rating = raw_rating if raw_rating else _extract_client_rating(combined_text)
+    client_rating = raw_rating if raw_rating else _extract_client_rating(combined_for_meta)
+
+    accepted = _parse_bool(raw.get("accepted"))
+    disregarded = False if accepted else _parse_bool(raw.get("disregarded"))
 
     normalized = {
         "id": _make_job_id(raw, idx),
         "title": title,
-        "description": description,
+        "description": clean_scope,
         "summary": summary,
         "job_url": job_url,
         "hires_info": hires_info,
@@ -649,7 +610,8 @@ def _normalize_job_record(raw: dict[str, Any], idx: int = 0) -> dict[str, Any]:
         "posted_minutes_ago": posted_mins,
         "posted_label": posted_label,
         "skills": skills_list,
-        "accepted": _parse_bool(raw.get("accepted")),
+        "accepted": accepted,
+        "disregarded": disregarded,
         "prospect_score": _parse_int(raw.get("prospect_score")),
         "prospect_tier": str(raw.get("prospect_tier") or "").strip().lower(),
         "prospect_reason": str(raw.get("prospect_reason") or "").strip(),
@@ -729,6 +691,7 @@ def save_jobs(jobs: list[dict[str, Any]]) -> None:
             job.get("posted_label", "Not specified"),
             ", ".join(job.get("skills") or []),
             "TRUE" if job.get("accepted") else "FALSE",
+            "TRUE" if job.get("disregarded") else "FALSE",
             job.get("prospect_score") if job.get("prospect_score") is not None else "",
             job.get("prospect_tier", ""),
             job.get("prospect_reason", ""),
@@ -1030,7 +993,9 @@ def parse_bulk_jobs_text(bulk_text: str, bulk_html: str = "") -> list[dict[str, 
         if not title:
             title = lines[0][:160]
 
-        description = " ".join(desc_lines) if desc_lines else title
+        raw_desc = " ".join(desc_lines) if desc_lines else title
+        clean_scope = _strip_metadata_from_scope(raw_desc) or raw_desc
+
         matched_html_url = _match_url_from_html_links(title, block, html_links, used_html_urls)
         job_url = matched_html_url or _extract_job_url(block, title)
         has_hires, hires_info = _extract_hires_info(block)
@@ -1081,14 +1046,14 @@ def parse_bulk_jobs_text(bulk_text: str, bulk_html: str = "") -> list[dict[str, 
         connects = int(conn_match.group(1)) if conn_match else None
 
         job_type = "hourly" if (hourly_rate is not None or re.search(r"\bhourly\b", block, re.IGNORECASE)) else "fixed"
-        skills = _extract_skills_from_block(f"{title} {description}")
-        experience_level = _extract_experience_level(f"{title} {description}")
-        project_type = _extract_project_type(f"{title} {description}", job_type)
-        summary = _build_job_summary(title, description)
+        skills = _extract_skills_from_block(f"{title} {clean_scope}")
+        experience_level = _extract_experience_level(f"{title} {raw_desc}")
+        project_type = _extract_project_type(f"{title} {clean_scope}", job_type)
+        summary = _build_work_summary(title, clean_scope)
 
         candidate = {
             "title": title,
-            "description": description,
+            "description": clean_scope,
             "summary": summary,
             "job_url": job_url,
             "hires_info": hires_info,
@@ -1110,6 +1075,7 @@ def parse_bulk_jobs_text(bulk_text: str, bulk_html: str = "") -> list[dict[str, 
             "posted_label": posted_label,
             "skills": skills,
             "accepted": False,
+            "disregarded": False,
         }
         candidate["id"] = _make_job_id(candidate, len(parsed_jobs))
         parsed_jobs.append(candidate)
@@ -1125,60 +1091,6 @@ def parse_bulk_jobs_text(bulk_text: str, bulk_html: str = "") -> list[dict[str, 
     return unique_batch
 
 
-def _enrich_job_from_link_if_needed(job: dict[str, Any], force_fetch: bool = False) -> dict[str, Any]:
-    updated = dict(job)
-    job_url = str(updated.get("job_url") or "").strip()
-    if not _is_direct_job_url(job_url):
-        return updated
-
-    needs_fetch = force_fetch or (
-        updated.get("client_rating") == "Not specified"
-        or updated.get("member_since") == "Not specified"
-        or not updated.get("payment_verified")
-        or len(str(updated.get("description") or "")) < 80
-    )
-    if not needs_fetch:
-        return updated
-
-    fetched = _fetch_job_page_details(job_url)
-    if not fetched:
-        return updated
-
-    if fetched.get("payment_verified"):
-        updated["payment_verified"] = True
-
-    fetched_since = str(fetched.get("member_since") or "").strip()
-    if fetched_since and fetched_since != "Not specified":
-        updated["member_since"] = fetched_since
-    elif not str(updated.get("member_since") or "").strip():
-        updated["member_since"] = "Not specified"
-
-    fetched_rating = str(fetched.get("client_rating") or "").strip()
-    if fetched_rating and fetched_rating != "Not specified":
-        updated["client_rating"] = fetched_rating
-    elif not str(updated.get("client_rating") or "").strip():
-        updated["client_rating"] = "Not specified"
-
-    fetched_spend = fetched.get("client_spend")
-    if isinstance(fetched_spend, float) and fetched_spend > 0 and (_parse_float(updated.get("client_spend")) or 0.0) == 0.0:
-        updated["client_spend"] = fetched_spend
-
-    fetched_loc = str(fetched.get("location") or "").strip()
-    if fetched_loc and str(updated.get("location") or "").strip() in {"", "Not specified", "Unknown"}:
-        updated["location"] = fetched_loc
-        updated["client_country"] = _normalize_country(fetched_loc)
-
-    fetched_desc = str(fetched.get("description") or "").strip()
-    if len(fetched_desc) > len(str(updated.get("description") or "")):
-        updated["description"] = fetched_desc
-        updated["summary"] = _build_job_summary(str(updated.get("title") or ""), fetched_desc)
-
-    if fetched.get("page_text"):
-        updated["_fetched_page_text"] = fetched["page_text"]
-
-    return updated
-
-
 def replace_active_batch_jobs(bulk_text: str, bulk_html: str = "") -> tuple[int, list[str]]:
     parsed_jobs = parse_bulk_jobs_text(bulk_text, bulk_html=bulk_html)
     if not parsed_jobs:
@@ -1191,7 +1103,6 @@ def replace_active_batch_jobs(bulk_text: str, bulk_html: str = "") -> tuple[int,
 
     for idx, job in enumerate(parsed_jobs):
         norm = _normalize_job_record(job, idx)
-        norm = _enrich_job_from_link_if_needed(norm, force_fetch=False)
         jid = str(norm["id"])
         batch_ids.append(jid)
         if jid not in existing_by_id:
@@ -1386,32 +1297,34 @@ def score_jobs_with_gemini(
 
 
 def _fallback_client_expectation_summary(job: dict[str, Any]) -> str:
-    raw_desc = re.sub(r"\s+", " ", str(job.get("description") or job.get("summary") or job.get("title") or "").strip())
-    parts = [p.strip() for p in re.split(r"[.;]+", raw_desc) if len(p.strip()) > 8][:3]
-    if not parts and raw_desc:
-        parts = [raw_desc[:140].strip()]
+    raw_scope = _strip_metadata_from_scope(str(job.get("description") or job.get("summary") or job.get("title") or ""))
+    if not raw_scope or raw_scope.lower() == str(job.get("title") or "").strip().lower():
+        return "• Not specified"
+    parts = [p.strip() for p in re.split(r"[.;]+", raw_scope) if len(p.strip()) > 6][:4]
+    if not parts:
+        parts = [raw_scope[:160].strip()]
     return "\n".join(f"• {p}" for p in parts)
 
 
 def generate_client_expectation_summary(job: dict[str, Any]) -> str:
-    enriched = _enrich_job_from_link_if_needed(job, force_fetch=True)
-    source_text = str(enriched.get("_fetched_page_text") or enriched.get("description") or enriched.get("summary") or "").strip()
+    clean_scope = _strip_metadata_from_scope(str(job.get("description") or job.get("summary") or ""))
+    title = str(job.get("title") or "").strip()
 
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if not api_key or genai is None or types is None:
-        return _fallback_client_expectation_summary(enriched)
+        return _fallback_client_expectation_summary(job)
 
-    job_text = (
-        f"Title: {enriched.get('title', 'Not specified')}\n"
-        f"Job Link: {enriched.get('job_url', 'Not specified')}\n"
-        f"Job Details:\n{source_text}"
-    )
+    if not clean_scope or (title and clean_scope.lower() == title.lower()):
+        return "• Not specified"
+
+    job_text = f"Job Title: {title or 'Not specified'}\nWork Scope:\n{clean_scope}"
 
     prompt = (
-        "Read the job summary/posting and write a short summary in bullet points of what the client is expecting.\n"
-        "Do NOT repeat client spendings, client location/country, budget/rate amounts, average hourly rate, or experience level.\n"
-        "Only include facts present in the job posting; if something is not specified in the link/posting, treat it as Not specified and do not invent it.\n"
-        "Focus strictly on work deliverables, expectations, and requirements in short bullet points starting with '• '.\n\n"
+        "Read the job scope and summarize the actual work and client expectations in short bullet points.\n"
+        "Strict rules:\n"
+        "1. Do NOT repeat client spendings, client location/country, budget/rate amounts, average hourly rate, experience level, payment verification, ratings, or proposal counts.\n"
+        "2. Only summarize what is stated in the work scope; if work details are not specified, output '• Not specified'.\n"
+        "3. Start every bullet with '• '.\n\n"
         f"{job_text}"
     )
 
@@ -1421,8 +1334,8 @@ def generate_client_expectation_summary(job: dict[str, Any]) -> str:
             model=GEMINI_MODEL_ID,
             contents=prompt,
             config=types.GenerateContentConfig(
-                system_instruction="Output only concise bullet points starting with '• '. No extra metadata.",
-                temperature=0.3,
+                system_instruction="Be concise and factual. Output only bullet points starting with '• '.",
+                temperature=0.25,
             ),
         )
         text = (response.text or "").strip()
@@ -1436,7 +1349,7 @@ def generate_client_expectation_summary(job: dict[str, Any]) -> str:
     except Exception:
         pass
 
-    return _fallback_client_expectation_summary(enriched)
+    return _fallback_client_expectation_summary(job)
 
 
 def _load_proposal_examples() -> str:
@@ -1654,6 +1567,27 @@ FEED_TEMPLATE = """
       font-weight: 700;
       font-size: 13px;
     }
+    .btn-disregard {
+      background: var(--brand-void);
+      color: var(--brand-mint);
+      border: 1px solid var(--brand-terracotta);
+      padding: 8px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 13px;
+    }
+    .btn-disregard:hover { background: var(--brand-terracotta); color: var(--brand-mint); }
+    .btn-disregarded {
+      background: var(--brand-terracotta);
+      color: var(--brand-mint);
+      border: 1px solid var(--brand-mint);
+      padding: 8px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 13px;
+    }
     .btn-clear {
       background: var(--brand-void);
       color: var(--brand-mint);
@@ -1767,6 +1701,16 @@ FEED_TEMPLATE = """
       color: var(--brand-void);
       margin-left: 6px;
     }
+    .disregarded-pill {
+      display: inline-block;
+      font-size: 12px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-weight: 700;
+      background: var(--brand-terracotta);
+      color: var(--brand-mint);
+      margin-left: 6px;
+    }
     .status { font-size: 12px; color: var(--brand-mint); margin-top: 8px; }
     .err {
       font-size: 12px;
@@ -1798,7 +1742,7 @@ FEED_TEMPLATE = """
   <div class="header">
     <div>
       <h2 style="margin:0; display:inline-block;">Upwork Filtered Job Feed</h2>
-      <span class="badge">Link Lookup + Payment Status + Client Rating</span>
+      <span class="badge">Clean Scope + Client Summary + Disregard Tab</span>
     </div>
     <div class="nav-actions">
       <a class="btn-nav" href="{{ url_for('dashboard_page') }}">Dashboard</a>
@@ -1921,13 +1865,16 @@ FEED_TEMPLATE = """
         <a class="tab-link {% if active_tab == 'hired' %}active{% endif %}" href="{{ url_for('index', tab='hired') }}">
           Hired ({{ hired_count }})
         </a>
+        <a class="tab-link {% if active_tab == 'disregarded' %}active{% endif %}" href="{{ url_for('index', tab='disregarded') }}">
+          Disregarded ({{ disregarded_count }})
+        </a>
       </div>
 
       <div class="panel top-bar">
         <div>
           <strong>{{ jobs|length }}</strong> shown in tab
           <span style="color:var(--brand-slate); font-size:13px;">
-            ({{ all_filtered_count }} filtered from {{ current_batch_count }} in current paste | {{ accepted_count }} accepted in Excel)
+            ({{ all_filtered_count }} filtered from {{ current_batch_count }} in current paste | {{ accepted_count }} accepted &amp; {{ disregarded_total_count }} disregarded in Excel)
           </span>
         </div>
 
@@ -1964,6 +1911,9 @@ FEED_TEMPLATE = """
               {% if job.get('has_hires') %}
                 <span class="hired-pill">{{ job.get('hires_info') or 'Hired' }}</span>
               {% endif %}
+              {% if job.get('disregarded') %}
+                <span class="disregarded-pill">Disregarded</span>
+              {% endif %}
             </div>
 
             <div class="card-actions">
@@ -1976,6 +1926,14 @@ FEED_TEMPLATE = """
                 <input type="hidden" name="tab" value="{{ active_tab }}" />
                 <button class="{% if job.get('accepted') %}btn-accepted{% else %}btn-accept{% endif %}" type="submit">
                   {% if job.get('accepted') %}Accepted (Perfect Fit){% else %}Accept Job{% endif %}
+                </button>
+              </form>
+
+              <form method="post" action="{{ url_for('toggle_disregard_job_route') }}" style="margin:0;">
+                <input type="hidden" name="job_id" value="{{ job.id }}" />
+                <input type="hidden" name="tab" value="{{ active_tab }}" />
+                <button class="{% if job.get('disregarded') %}btn-disregarded{% else %}btn-disregard{% endif %}" type="submit">
+                  {% if job.get('disregarded') %}Restore Job{% else %}Disregard Job{% endif %}
                 </button>
               </form>
 
@@ -2033,14 +1991,14 @@ FEED_TEMPLATE = """
 
           <div class="summary-box">
             <div class="summary-header">
-              <span class="summary-title">Summary</span>
+              <span class="summary-title">Work Summary</span>
               <form method="post" action="{{ url_for('summarize_job_route') }}" style="margin:0;">
                 <input type="hidden" name="job_id" value="{{ job.id }}" />
                 <input type="hidden" name="tab" value="{{ active_tab }}" />
                 <button class="btn-mini" type="submit">Client Summary</button>
               </form>
             </div>
-            <div>{{ job.get('summary') or job.get('description') }}</div>
+            <div>{{ job.get('summary') or 'Not specified' }}</div>
 
             {% if (summarized_job_id == job.id and expectation_summary) or job.get('client_expectation_summary') %}
               <div class="expectation-box">{{ expectation_summary if summarized_job_id == job.id and expectation_summary else job.get('client_expectation_summary') }}</div>
@@ -2056,9 +2014,7 @@ FEED_TEMPLATE = """
                 {% endfor %}
               </div>
             {% endif %}
-            {% if job.get('description') %}
-              <div class="desc">{{ job.description }}</div>
-            {% endif %}
+            <div class="desc">{{ job.get('description') or 'Not specified' }}</div>
           </div>
 
           {% if (generated_job_id == job.id and proposal_text) or job.get('proposal_draft') %}
@@ -2066,7 +2022,13 @@ FEED_TEMPLATE = """
           {% endif %}
         </div>
       {% else %}
-        <div class="panel">No jobs in the current paste match your filters and tab selection. Paste jobs on the left to begin.</div>
+        <div class="panel">
+          {% if active_tab == 'disregarded' %}
+            No disregarded jobs match your current view. Click "Disregard Job" on any job card to move it here and save it to Excel.
+          {% else %}
+            No jobs in the current paste match your filters and tab selection. Paste jobs on the left to begin.
+          {% endif %}
+        </div>
       {% endfor %}
     </div>
   </div>
@@ -2157,7 +2119,7 @@ DASHBOARD_TEMPLATE = """
       font-weight: 600;
       font-size: 13px;
     }
-    .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-bottom: 24px; }
+    .stats-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; margin-bottom: 24px; }
     .stat-card {
       background: var(--brand-navy);
       border: 1px solid var(--brand-slate);
@@ -2175,6 +2137,9 @@ DASHBOARD_TEMPLATE = """
     table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
     th, td { text-align: left; padding: 10px; border-bottom: 1px solid var(--brand-slate); }
     th { color: var(--brand-slate); }
+    @media (max-width: 900px) {
+      .stats-grid { grid-template-columns: 1fr 1fr; }
+    }
   </style>
 </head>
 <body>
@@ -2199,6 +2164,10 @@ DASHBOARD_TEMPLATE = """
       <div class="stat-card">
         <div class="stat-label">Jobs Accepted (Total in Excel)</div>
         <div class="stat-value">{{ total_accepted }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Jobs Disregarded (Total in Excel)</div>
+        <div class="stat-value">{{ total_disregarded }}</div>
       </div>
     </div>
 
@@ -2263,11 +2232,18 @@ def _render_feed(
     cfg = load_filters()
     all_jobs = load_jobs()
     batch_jobs = get_active_batch_jobs(all_jobs)
-    filtered_jobs = filter_and_sort_jobs(batch_jobs, cfg)
+    filtered_all = filter_and_sort_jobs(batch_jobs, cfg)
 
-    high_jobs = [j for j in filtered_jobs if (j.get("prospect_tier") == "high_prospect") or ((j.get("prospect_score") or 0) >= 60)]
-    low_jobs = [j for j in filtered_jobs if j not in high_jobs]
-    hired_jobs = [j for j in filtered_jobs if _parse_bool(j.get("has_hires"))]
+    active_filtered_jobs = [j for j in filtered_all if not _parse_bool(j.get("disregarded"))]
+    disregarded_filtered_jobs = [j for j in filtered_all if _parse_bool(j.get("disregarded"))]
+    disregarded_all_jobs = [j for j in all_jobs if _parse_bool(j.get("disregarded"))]
+
+    high_jobs = [
+        j for j in active_filtered_jobs
+        if (j.get("prospect_tier") == "high_prospect") or ((j.get("prospect_score") or 0) >= 60)
+    ]
+    low_jobs = [j for j in active_filtered_jobs if j not in high_jobs]
+    hired_jobs = [j for j in filtered_all if _parse_bool(j.get("has_hires"))]
 
     if active_tab == "high_prospect":
         displayed_jobs = sorted(high_jobs, key=lambda j: (j.get("prospect_score") or 0), reverse=True)
@@ -2275,10 +2251,14 @@ def _render_feed(
         displayed_jobs = sorted(low_jobs, key=lambda j: (j.get("prospect_score") or 0), reverse=False)
     elif active_tab == "hired":
         displayed_jobs = hired_jobs
+    elif active_tab == "disregarded":
+        displayed_jobs = disregarded_filtered_jobs if disregarded_filtered_jobs else disregarded_all_jobs
     else:
-        displayed_jobs = filtered_jobs
+        displayed_jobs = active_filtered_jobs
 
     accepted_count = sum(1 for j in all_jobs if _parse_bool(j.get("accepted")))
+    disregarded_total_count = len(disregarded_all_jobs)
+    disregarded_tab_count = len(disregarded_filtered_jobs) if disregarded_filtered_jobs else disregarded_total_count
     api_key_set = bool((os.environ.get("GEMINI_API_KEY") or "").strip())
 
     return render_template_string(
@@ -2286,10 +2266,12 @@ def _render_feed(
         cfg=cfg,
         jobs=displayed_jobs,
         current_batch_count=len(batch_jobs),
-        all_filtered_count=len(filtered_jobs),
+        all_filtered_count=len(active_filtered_jobs),
         high_count=len(high_jobs),
         low_count=len(low_jobs),
         hired_count=len(hired_jobs),
+        disregarded_count=disregarded_tab_count,
+        disregarded_total_count=disregarded_total_count,
         accepted_count=accepted_count,
         active_tab=active_tab,
         saved_msg=saved_msg,
@@ -2320,13 +2302,15 @@ def dashboard_page():
     cfg = load_filters()
     all_jobs = load_jobs()
     batch_jobs = get_active_batch_jobs(all_jobs)
-    filtered_jobs = filter_and_sort_jobs(batch_jobs, cfg)
+    filtered_jobs = [j for j in filter_and_sort_jobs(batch_jobs, cfg) if not _parse_bool(j.get("disregarded"))]
     accepted_jobs = [j for j in all_jobs if _parse_bool(j.get("accepted"))]
+    disregarded_jobs = [j for j in all_jobs if _parse_bool(j.get("disregarded"))]
     return render_template_string(
         DASHBOARD_TEMPLATE,
         current_batch_count=len(batch_jobs),
         total_filtered=len(filtered_jobs),
         total_accepted=len(accepted_jobs),
+        total_disregarded=len(disregarded_jobs),
         accepted_jobs=accepted_jobs,
     )
 
@@ -2381,13 +2365,34 @@ def toggle_accept_job_route():
     all_jobs = load_jobs()
     for job in all_jobs:
         if str(job.get("id")) == job_id:
-            job["accepted"] = not _parse_bool(job.get("accepted"))
+            next_acc = not _parse_bool(job.get("accepted"))
+            job["accepted"] = next_acc
+            if next_acc:
+                job["disregarded"] = False
             break
     save_jobs(all_jobs)
     batch_ids = set(load_batch_ids() or [])
     updated_jobs, ai_msg = score_jobs_with_gemini(all_jobs, target_ids=batch_ids if batch_ids else None)
     save_jobs(updated_jobs)
     return redirect(url_for("index", tab=tab, ai_msg=ai_msg))
+
+
+@app.route("/disregard-job", methods=["POST"])
+def toggle_disregard_job_route():
+    job_id = (request.form.get("job_id") or "").strip()
+    tab = (request.form.get("tab") or "all").strip().lower()
+    all_jobs = load_jobs()
+    next_state = False
+    for job in all_jobs:
+        if str(job.get("id")) == job_id:
+            next_state = not _parse_bool(job.get("disregarded"))
+            job["disregarded"] = next_state
+            if next_state:
+                job["accepted"] = False
+            break
+    save_jobs(all_jobs)
+    status_msg = "Job marked as disregarded and saved to Excel." if next_state else "Job restored from disregarded and saved to Excel."
+    return redirect(url_for("index", tab=tab, ai_msg=status_msg))
 
 
 @app.route("/analyze-prospects", methods=["POST"])
@@ -2406,18 +2411,15 @@ def summarize_job_route():
     tab = (request.form.get("tab") or "all").strip().lower()
     all_jobs = load_jobs()
 
-    target_idx = next((i for i, j in enumerate(all_jobs) if str(j.get("id")) == target_id), None)
+    target_job = next((j for j in all_jobs if str(j.get("id")) == target_id), None)
     expectation_summary = None
     error_msg = ""
 
-    if target_idx is None:
+    if target_job is None:
         error_msg = "Selected job was not found."
     else:
-        enriched_job = _enrich_job_from_link_if_needed(all_jobs[target_idx], force_fetch=True)
-        expectation_summary = generate_client_expectation_summary(enriched_job)
-        enriched_job.pop("_fetched_page_text", None)
-        enriched_job["client_expectation_summary"] = expectation_summary
-        all_jobs[target_idx] = enriched_job
+        expectation_summary = generate_client_expectation_summary(target_job)
+        target_job["client_expectation_summary"] = expectation_summary
         save_jobs(all_jobs)
 
     return _render_feed(
