@@ -104,6 +104,9 @@ COUNTRY_CODE_MAP: dict[str, str] = {
     "FR": "France",
     "AE": "United Arab Emirates",
     "UAE": "United Arab Emirates",
+    "SA": "Saudi Arabia",
+    "KSA": "Saudi Arabia",
+    "SAUDI ARABIA": "Saudi Arabia",
     "SG": "Singapore",
     "NL": "Netherlands",
     "ES": "Spain",
@@ -264,6 +267,9 @@ def _extract_client_rating(block: str) -> str:
     )
     if m:
         return f"{m.group(1)} / 5"
+    m_inline = re.search(r"\bVerified\s+([0-5](?:\.\d{1,2})?)\b", block, re.IGNORECASE)
+    if m_inline:
+        return f"{m_inline.group(1)} / 5"
     m2 = re.search(r"\bRating\s*[:\-]?\s*([0-5](?:\.\d{1,2})?)\b", block, re.IGNORECASE)
     if m2:
         return f"{m2.group(1)} / 5"
@@ -272,7 +278,11 @@ def _extract_client_rating(block: str) -> str:
 
 def _extract_payment_verification(block: str) -> tuple[bool, str]:
     low = (block or "").lower()
-    verified = "payment verified" in low or "verified payment" in low
+    verified = (
+        "payment verified" in low
+        or "verified payment" in low
+        or bool(re.search(r"\bverified\s+[0-5](?:\.\d{1,2})?\b", low))
+    )
     since_match = re.search(
         r"(?:Member\s+since|Joined|Using\s+Upwork\s+since)\s*[:\-]?\s*([A-Za-z]+\s+\d{4}|\d{4})",
         block or "",
@@ -299,7 +309,6 @@ def _strip_metadata_from_scope(text: str) -> str:
                 "verified payment",
                 "out of 5",
                 "total spent",
-                "spent",
                 "member since",
                 "proposals:",
                 "connects",
@@ -307,13 +316,6 @@ def _strip_metadata_from_scope(text: str) -> str:
                 "est. budget",
                 "fixed price",
                 "fixed-price",
-                "hourly",
-                "entry level",
-                "intermediate",
-                "expert",
-                "client location",
-                "location:",
-                "country:",
                 "http://",
                 "https://",
             )
@@ -323,7 +325,39 @@ def _strip_metadata_from_scope(text: str) -> str:
 
     joined = " ".join(cleaned_lines)
     joined = re.sub(r"https?://\S+", "", joined)
-    joined = re.sub(r"\$\s*[\d,]+(?:\.\d+)?\s*[km]?\+?\s*(?:spent|total spent)?", "", joined, flags=re.IGNORECASE)
+
+    # Strip leading Upwork summary metadata prefixes such as:
+    # "Verified 5.0 $300+ spent Location Saudi Arabia Expert $10.00 ..."
+    joined = re.sub(
+        r"^(?:Payment\s+(?:Un)?Verified|Verified)\s*(?:[0-5](?:\.\d{1,2})?)?\s*",
+        "",
+        joined,
+        flags=re.IGNORECASE,
+    )
+    joined = re.sub(
+        r"^\$?\s*[\d,]+(?:\.\d+)?\s*[km]?\+?\s*(?:spent|total spent)?\s*",
+        "",
+        joined,
+        flags=re.IGNORECASE,
+    )
+    joined = re.sub(
+        r"^Location\s+[A-Za-z ,]+?(?=\s+(?:Entry[\s-]?Level|Intermediate|Expert|\$|[A-Z][a-z]+))",
+        "",
+        joined,
+        flags=re.IGNORECASE,
+    )
+    joined = re.sub(
+        r"^(?:Entry[\s-]?Level|Intermediate|Expert)\s+(?:\$[\d,]+(?:\.\d+)?(?:\s*/\s*hr)?\s*)?",
+        "",
+        joined,
+        flags=re.IGNORECASE,
+    )
+    joined = re.sub(r"^\$[\d,]+(?:\.\d+)?(?:\s*/\s*hr)?\s+", "", joined)
+
+    # Strip remaining inline metadata chunks
+    joined = re.sub(r"\bVerified\s+[0-5](?:\.\d{1,2})?\b", "", joined, flags=re.IGNORECASE)
+    joined = re.sub(r"\$\s*[\d,]+(?:\.\d+)?\s*[km]?\+?\s*(?:spent|total spent)", "", joined, flags=re.IGNORECASE)
+    joined = re.sub(r"\bLocation\s+[A-Za-z ,]+?(?=\s+(?:Entry[\s-]?Level|Intermediate|Expert|\$|[A-Z]))", "", joined, flags=re.IGNORECASE)
     joined = re.sub(r"\b[0-5](?:\.\d{1,2})?\s*(?:out of 5|/\s*5|stars?)\b", "", joined, flags=re.IGNORECASE)
     joined = re.sub(r"\b(?:Payment\s+(?:Un)?Verified|Member\s+since\s+[A-Za-z0-9 ,]+)\b", "", joined, flags=re.IGNORECASE)
     joined = re.sub(r"\b(?:Proposals?|Connects?)\s*[:\-]?\s*(?:Less\s+than\s+5|\d+(?:\s*(?:to|-)\s*\d+)?\+?)\b", "", joined, flags=re.IGNORECASE)
@@ -371,15 +405,71 @@ def _extract_project_type(text: str, job_type: str) -> str:
     return "Hourly Engagement" if job_type == "hourly" else "Fixed-Scope Project"
 
 
-def _build_work_summary(title: str, description: str) -> str:
+def _build_bullet_summary_fallback(title: str, description: str) -> str:
     clean_scope = _strip_metadata_from_scope(description) or re.sub(r"\s+", " ", (description or "").strip())
     if not clean_scope:
-        return (title or "Not specified").strip()
-    sentences = re.split(r"(?<=[.!?])\s+", clean_scope)
-    summary = " ".join(sentences[:2]).strip()
-    if len(summary) > 240:
-        summary = summary[:237].rsplit(" ", 1)[0].strip() + "..."
-    return summary
+        return f"• {(title or 'Not specified').strip()}"
+
+    # Split on existing bullet symbols or sentence boundaries
+    raw_chunks = re.split(r"\s*•\s*|(?<=[.!?])\s+(?=[A-Z])", clean_scope)
+    points: list[str] = []
+    for chunk in raw_chunks:
+        item = _strip_metadata_from_scope(chunk).strip(" :-•")
+        if len(item) < 10:
+            continue
+        if len(item) > 130:
+            item = item[:127].rsplit(" ", 1)[0].strip() + "..."
+        points.append(f"• {item}")
+        if len(points) >= 5:
+            break
+
+    if not points:
+        fallback_txt = clean_scope[:130].rsplit(" ", 1)[0].strip()
+        return f"• {fallback_txt}..." if len(clean_scope) > 130 else f"• {clean_scope}"
+
+    return "\n".join(points)
+
+
+def condense_scope_into_pointers(title: str, description: str) -> str:
+    clean_scope = _strip_metadata_from_scope(description) or re.sub(r"\s+", " ", (description or "").strip())
+    fallback = _build_bullet_summary_fallback(title, clean_scope)
+
+    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not api_key or genai is None or types is None or not clean_scope:
+        return fallback
+
+    prompt = (
+        "Read the full job scope below and condense the actual work, deliverables, and requirements into 3 to 5 concise bullet points.\n"
+        "Strict rules:\n"
+        "1. Every line must start with '• '.\n"
+        "2. Do NOT include client spendings, client country/location, budget/rate dollar amounts, client ratings, payment verification, or proposal counts.\n"
+        "3. Keep each bullet short, clear, and focused strictly on the work to be done.\n\n"
+        f"Job Title: {title or 'Not specified'}\n"
+        f"Full Scope:\n{clean_scope}"
+    )
+
+    try:
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model=GEMINI_MODEL_ID,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction="Condense job scopes into crisp bullet points starting with '• '. No metadata or money amounts.",
+            ),
+        )
+        raw_out = (response.text or "").strip()
+        if raw_out:
+            bullets: list[str] = []
+            for line in raw_out.splitlines():
+                cleaned = re.sub(r"^(?:•|-|\*|\d+[.)])\s*", "", line.strip()).strip()
+                if cleaned:
+                    bullets.append(f"• {cleaned}")
+            if bullets:
+                return "\n".join(bullets[:6])
+    except Exception:
+        pass
+
+    return fallback
 
 
 def _compute_avg_hourly_rate(job: dict[str, Any]) -> str:
@@ -572,7 +662,13 @@ def _normalize_job_record(raw: dict[str, Any], idx: int = 0) -> dict[str, Any]:
     client_country = str(raw.get("client_country") or "").strip() or _normalize_country(location)
     experience_level = str(raw.get("experience_level") or "").strip() or _extract_experience_level(combined_for_meta)
     project_type = str(raw.get("project_type") or "").strip() or _extract_project_type(combined_for_meta, job_type)
-    summary = str(raw.get("summary") or "").strip() or _build_work_summary(title, clean_scope)
+
+    existing_summary = str(raw.get("summary") or "").strip()
+    cleaned_existing = _strip_metadata_from_scope(existing_summary)
+    if existing_summary and "•" in existing_summary and cleaned_existing:
+        summary = existing_summary
+    else:
+        summary = _build_bullet_summary_fallback(title, clean_scope)
 
     inferred_verified, inferred_since = _extract_payment_verification(combined_for_meta)
     payment_verified = _parse_bool(raw.get("payment_verified")) or inferred_verified
@@ -1016,6 +1112,12 @@ def parse_bulk_jobs_text(bulk_text: str, bulk_html: str = "") -> list[dict[str, 
                 block,
                 re.IGNORECASE,
             )
+            if not budget_match:
+                budget_match = re.search(
+                    r"\b(?:Entry[\s-]?Level|Intermediate|Expert)\s+\$\s*(\d+(?:,\d{3})*(?:\.\d+)?)\b",
+                    block,
+                    re.IGNORECASE,
+                )
             if budget_match:
                 budget = _parse_float(budget_match.group(1))
 
@@ -1036,9 +1138,11 @@ def parse_bulk_jobs_text(bulk_text: str, bulk_html: str = "") -> list[dict[str, 
         )
         proposals = prop_match.group(1).strip() if prop_match else "Not specified"
 
-        loc_match = re.search(r"(?:Location|Client location|Country)\s*[:\-]?\s*([A-Za-z ,]+)", block, re.IGNORECASE)
+        loc_match = re.search(r"\bLocation\s+([A-Za-z ,]+?)(?=\s+(?:Entry[\s-]?Level|Intermediate|Expert|\$|[A-Z]))", block, re.IGNORECASE)
         if not loc_match:
-            loc_match = re.search(r"spent\s+([A-Z]{2,3}|United States|United Kingdom|India|Canada|Australia)\b", block)
+            loc_match = re.search(r"(?:Location|Client location|Country)\s*[:\-]?\s*([A-Za-z ,]+)", block, re.IGNORECASE)
+        if not loc_match:
+            loc_match = re.search(r"spent\s+([A-Z]{2,3}|United States|United Kingdom|India|Canada|Australia|Saudi Arabia)\b", block, re.IGNORECASE)
         location = loc_match.group(1).strip() if loc_match else "Not specified"
         client_country = _normalize_country(location)
 
@@ -1049,7 +1153,7 @@ def parse_bulk_jobs_text(bulk_text: str, bulk_html: str = "") -> list[dict[str, 
         skills = _extract_skills_from_block(f"{title} {clean_scope}")
         experience_level = _extract_experience_level(f"{title} {raw_desc}")
         project_type = _extract_project_type(f"{title} {clean_scope}", job_type)
-        summary = _build_work_summary(title, clean_scope)
+        summary = condense_scope_into_pointers(title, clean_scope)
 
         candidate = {
             "title": title,
@@ -1238,7 +1342,6 @@ def score_jobs_with_gemini(
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     system_instruction="You are a job-matching analyst. Respond strictly with a JSON array.",
-                    temperature=0.2,
                 ),
             )
             raw_text = (response.text or "").strip()
@@ -1296,60 +1399,10 @@ def score_jobs_with_gemini(
     return updated_fallback, fallback_msg
 
 
-def _fallback_client_expectation_summary(job: dict[str, Any]) -> str:
-    raw_scope = _strip_metadata_from_scope(str(job.get("description") or job.get("summary") or job.get("title") or ""))
-    if not raw_scope or raw_scope.lower() == str(job.get("title") or "").strip().lower():
-        return "• Not specified"
-    parts = [p.strip() for p in re.split(r"[.;]+", raw_scope) if len(p.strip()) > 6][:4]
-    if not parts:
-        parts = [raw_scope[:160].strip()]
-    return "\n".join(f"• {p}" for p in parts)
-
-
 def generate_client_expectation_summary(job: dict[str, Any]) -> str:
     clean_scope = _strip_metadata_from_scope(str(job.get("description") or job.get("summary") or ""))
     title = str(job.get("title") or "").strip()
-
-    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
-    if not api_key or genai is None or types is None:
-        return _fallback_client_expectation_summary(job)
-
-    if not clean_scope or (title and clean_scope.lower() == title.lower()):
-        return "• Not specified"
-
-    job_text = f"Job Title: {title or 'Not specified'}\nWork Scope:\n{clean_scope}"
-
-    prompt = (
-        "Read the job scope and summarize the actual work and client expectations in short bullet points.\n"
-        "Strict rules:\n"
-        "1. Do NOT repeat client spendings, client location/country, budget/rate amounts, average hourly rate, experience level, payment verification, ratings, or proposal counts.\n"
-        "2. Only summarize what is stated in the work scope; if work details are not specified, output '• Not specified'.\n"
-        "3. Start every bullet with '• '.\n\n"
-        f"{job_text}"
-    )
-
-    try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=GEMINI_MODEL_ID,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction="Be concise and factual. Output only bullet points starting with '• '.",
-                temperature=0.25,
-            ),
-        )
-        text = (response.text or "").strip()
-        if text:
-            lines = [line.strip() for line in text.splitlines() if line.strip()]
-            formatted = [
-                line if line.startswith(("•", "-", "*")) else f"• {line}"
-                for line in lines
-            ]
-            return "\n".join(formatted)
-    except Exception:
-        pass
-
-    return _fallback_client_expectation_summary(job)
+    return condense_scope_into_pointers(title, clean_scope)
 
 
 def _load_proposal_examples() -> str:
@@ -1399,7 +1452,6 @@ def generate_proposal_text(job: dict[str, Any]) -> str:
         contents=prompt,
         config=types.GenerateContentConfig(
             system_instruction="You are a skilled presentation and visual designer writing clear, concise Upwork proposals.",
-            temperature=0.5,
         ),
     )
     return (response.text or "").strip()
@@ -1843,14 +1895,9 @@ FEED_TEMPLATE = """
       text-transform: uppercase;
       letter-spacing: 0.04em;
     }
-    .expectation-box {
-      margin-top: 10px;
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      border-radius: 8px;
-      padding: 10px 12px;
-      white-space: pre-wrap;
-      font-size: 13px;
+    .summary-pointers {
+      white-space: pre-line;
+      line-height: 1.6;
       color: var(--text-primary);
     }
     .scope-section {
@@ -2232,10 +2279,10 @@ FEED_TEMPLATE = """
                   <button class="btn-outline" type="submit">Client Summary</button>
                 </form>
               </div>
-              <div>{{ job.get('summary') or 'Not specified' }}</div>
+              <div class="summary-pointers">{{ job.get('summary') or '• Not specified' }}</div>
 
               {% if (summarized_job_id == job.id and expectation_summary) or job.get('client_expectation_summary') %}
-                <div class="expectation-box">{{ expectation_summary if summarized_job_id == job.id and expectation_summary else job.get('client_expectation_summary') }}</div>
+                <div class="summary-pointers" style="margin-top:8px; padding-top:8px; border-top:1px dashed var(--border-subtle);">{{ expectation_summary if summarized_job_id == job.id and expectation_summary else job.get('client_expectation_summary') }}</div>
               {% endif %}
             </div>
 
@@ -2647,7 +2694,15 @@ def bulk_paste_route():
     batch_cnt, batch_ids = replace_active_batch_jobs(bulk_text, bulk_html=bulk_html)
     if batch_ids:
         all_jobs = load_jobs()
-        score_jobs_with_gemini(all_jobs, target_ids=set(batch_ids))
+        batch_set = set(batch_ids)
+        for job in all_jobs:
+            if str(job.get("id")) in batch_set:
+                job["summary"] = condense_scope_into_pointers(
+                    str(job.get("title") or ""),
+                    str(job.get("description") or ""),
+                )
+        save_jobs(all_jobs)
+        score_jobs_with_gemini(all_jobs, target_ids=batch_set)
     return redirect(url_for("index", batch_cnt=str(batch_cnt)))
 
 
@@ -2712,6 +2767,7 @@ def summarize_job_route():
         error_msg = "Selected job was not found."
     else:
         expectation_summary = generate_client_expectation_summary(target_job)
+        target_job["summary"] = expectation_summary
         target_job["client_expectation_summary"] = expectation_summary
         save_jobs(all_jobs)
 
