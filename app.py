@@ -33,7 +33,7 @@ FILTERS_FILE = DATA_DIR / "filters.json"
 EXAMPLES_FILE = APP_DIR / "proposal_examples.json"
 BATCH_FILE = DATA_DIR / "current_batch.json"
 
-GEMINI_MODEL_ID = "gemini-3.5-flash"
+GEMINI_MODEL_ID = "gemini-3.5-flash-lite"
 
 EMPTY_FILTERS: dict[str, str] = {
     "include_keywords": "",
