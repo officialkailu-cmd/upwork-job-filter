@@ -1,11 +1,12 @@
 import hashlib
+import html
 import json
 import os
 import re
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus
 
 from flask import Flask, redirect, render_template_string, request, send_file, url_for
 
@@ -21,16 +22,47 @@ except ImportError:
     genai = None
     types = None
 
-app = Flask(__name__)
 
-BASE_DIR = Path(__file__).resolve().parent
-EXCEL_FILE = BASE_DIR / "upwork_jobs.xlsx"
-JOBS_JSON_FILE = BASE_DIR / "jobs.json"
-FILTERS_FILE = BASE_DIR / "filters.json"
-EXAMPLES_FILE = BASE_DIR / "proposal_examples.json"
-BATCH_FILE = BASE_DIR / "latest_batch.json"
+APP_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.environ.get("DATA_DIR", str(APP_DIR / "data")))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-GEMINI_MODEL_ID = "gemini-3.5-flash-lite"
+EXCEL_FILE = DATA_DIR / "upwork_jobs.xlsx"
+JOBS_JSON_FILE = DATA_DIR / "upwork_jobs.json"
+FILTERS_FILE = DATA_DIR / "filters.json"
+EXAMPLES_FILE = APP_DIR / "proposal_examples.json"
+BATCH_FILE = DATA_DIR / "current_batch.json"
+
+GEMINI_MODEL_ID = "gemini-2.5-flash"
+
+EMPTY_FILTERS: dict[str, str] = {
+    "include_keywords": "",
+    "exclude_words": "",
+    "min_hourly_rate": "",
+    "max_hourly_rate": "",
+    "min_budget": "",
+    "max_budget": "",
+    "min_client_spend": "",
+    "client_locations": "",
+    "min_connects": "",
+    "max_connects": "",
+    "sort_by": "posted_newest",
+}
+
+ALLOWED_SORTS = {
+    "posted_newest",
+    "posted_oldest",
+    "proposals_low",
+    "proposals_high",
+}
+
+ALLOWED_TABS = {
+    "all",
+    "high_prospect",
+    "low_prospect",
+    "hired",
+    "disregarded",
+}
 
 EXCEL_HEADERS = [
     "id",
@@ -66,137 +98,146 @@ EXCEL_HEADERS = [
     "client_expectation_summary",
 ]
 
-ALLOWED_SORTS = {
-    "posted_newest",
-    "posted_oldest",
-    "proposals_low",
-    "proposals_high",
-}
 
-ALLOWED_TABS = {"all", "high_prospect", "low_prospect", "hired", "disregarded"}
-
-EMPTY_FILTERS: dict[str, str] = {
-    "include_keywords": "",
-    "exclude_words": "",
-    "min_hourly_rate": "",
-    "max_hourly_rate": "",
-    "min_budget": "",
-    "max_budget": "",
-    "min_client_spend": "",
-    "client_locations": "",
-    "min_connects": "",
-    "max_connects": "",
-    "sort_by": "posted_newest",
-}
-
-COUNTRY_CODE_MAP: dict[str, str] = {
-    "US": "United States",
-    "USA": "United States",
-    "UK": "United Kingdom",
-    "GBR": "United Kingdom",
-    "IN": "India",
-    "IND": "India",
-    "CA": "Canada",
-    "CAN": "Canada",
-    "AU": "Australia",
-    "AUS": "Australia",
-    "DE": "Germany",
-    "FR": "France",
-    "AE": "United Arab Emirates",
-    "UAE": "United Arab Emirates",
-    "SA": "Saudi Arabia",
-    "KSA": "Saudi Arabia",
-    "SAUDI ARABIA": "Saudi Arabia",
-    "SG": "Singapore",
-    "NL": "Netherlands",
-    "ES": "Spain",
-    "IT": "Italy",
-    "BR": "Brazil",
-    "JOR": "Jordan",
-}
+app = Flask(__name__)
 
 
 class _AnchorExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
-        self._in_a = False
-        self._href = ""
-        self._buf: list[str] = []
-        self.links: list[tuple[str, str]] = []
+        self.links: list[dict[str, str]] = []
+        self._current_href: str | None = None
+        self._text_parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.lower() == "a":
-            attr_map = {k.lower(): (v or "") for k, v in attrs}
-            href = attr_map.get("href", "").strip()
+            href = ""
+            for k, v in attrs:
+                if k.lower() == "href" and v:
+                    href = v.strip()
+                    break
             if href:
-                self._in_a = True
-                self._href = href
-                self._buf = []
+                self._current_href = href
+                self._text_parts = []
 
     def handle_data(self, data: str) -> None:
-        if self._in_a:
-            self._buf.append(data)
+        if self._current_href is not None:
+            self._text_parts.append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "a" and self._in_a:
-            text = re.sub(r"\s+", " ", "".join(self._buf)).strip()
-            if self._href and text:
-                self.links.append((text, self._href))
-            self._in_a = False
-            self._href = ""
-            self._buf = []
+        if tag.lower() == "a" and self._current_href is not None:
+            text = re.sub(r"\s+", " ", "".join(self._text_parts)).strip()
+            href = self._current_href
+            if href.startswith("/"):
+                href = f"https://www.upwork.com{href}"
+            if "upwork.com" in href.lower() and ("/jobs/" in href.lower() or "~0" in href.lower()):
+                self.links.append({"href": href, "text": text})
+            self._current_href = None
+            self._text_parts = []
 
 
-def _extract_html_job_links(bulk_html: str) -> list[tuple[str, str]]:
-    if not bulk_html or not bulk_html.strip():
+def _extract_html_job_links(bulk_html: str) -> list[dict[str, str]]:
+    if not bulk_html or "<a" not in bulk_html.lower():
         return []
     parser = _AnchorExtractor()
     try:
         parser.feed(bulk_html)
+        parser.close()
     except Exception:
         return []
-
-    results: list[tuple[str, str]] = []
-    for anchor_text, raw_href in parser.links:
-        full_url = urljoin("https://www.upwork.com", raw_href.strip())
-        if "/jobs/" in full_url.lower() or re.search(r"~0[12]\d{14,22}", full_url):
-            clean_url = full_url.split("?")[0].rstrip("/")
-            results.append((anchor_text, clean_url))
-    return results
+    deduped: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in parser.links:
+        href = item.get("href", "").strip()
+        if href and href not in seen:
+            seen.add(href)
+            deduped.append({"href": href, "text": item.get("text", "").strip()})
+    return deduped
 
 
 def _match_url_from_html_links(
     title: str,
     block: str,
-    html_links: list[tuple[str, str]],
+    html_links: list[dict[str, str]],
     used_urls: set[str],
-) -> str | None:
-    if not html_links:
+) -> str:
+    title_low = re.sub(r"\s+", " ", (title or "").strip().lower())
+    title_words = {w for w in re.findall(r"[a-z0-9]{3,}", title_low) if w not in {"the", "and", "for", "with", "from"}}
+
+    for link in html_links:
+        href = link["href"]
+        if href in used_urls:
+            continue
+        ltext = link["text"].lower()
+        if ltext and (title_low in ltext or ltext in title_low):
+            used_urls.add(href)
+            return href
+        if title_words and ltext:
+            lwords = set(re.findall(r"[a-z0-9]{3,}", ltext))
+            if len(title_words.intersection(lwords)) >= max(1, min(3, len(title_words))):
+                used_urls.add(href)
+                return href
+
+    for link in html_links:
+        href = link["href"]
+        if href not in used_urls:
+            used_urls.add(href)
+            return href
+
+    return ""
+
+
+def _parse_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    cleaned = re.sub(r"[^0-9.]", "", str(val))
+    if not cleaned:
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
         return None
 
-    norm_title = re.sub(r"\s+", " ", (title or "").strip().lower())
-    norm_block = re.sub(r"\s+", " ", (block or "").strip().lower())
 
-    for anchor_text, url in html_links:
-        norm_anchor = re.sub(r"\s+", " ", anchor_text.strip().lower())
-        if len(norm_anchor) < 6:
-            continue
-        if norm_title and (norm_anchor == norm_title or norm_anchor in norm_title or norm_title in norm_anchor):
-            used_urls.add(url)
-            return url
+def _parse_int(val: Any) -> int | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val)
+    cleaned = re.sub(r"[^0-9-]", "", str(val))
+    if not cleaned or cleaned == "-":
+        return None
+    try:
+        return int(cleaned)
+    except ValueError:
+        return None
 
-    for anchor_text, url in html_links:
-        norm_anchor = re.sub(r"\s+", " ", anchor_text.strip().lower())
-        if len(norm_anchor) >= 8 and norm_anchor in norm_block:
-            used_urls.add(url)
-            return url
 
-    for _, url in html_links:
-        if url not in used_urls:
-            used_urls.add(url)
-            return url
+def _parse_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return False
+    return str(val).strip().lower() in {"true", "1", "yes", "y"}
 
-    return None
+
+def _parse_spend_usd(val: Any) -> float:
+    if val is None or val == "":
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    raw = str(val).strip().lower().replace(",", "")
+    mult = 1.0
+    if "m" in raw:
+        mult = 1_000_000.0
+    elif "k" in raw:
+        mult = 1_000.0
+    num = _parse_float(raw)
+    return (num * mult) if num is not None else 0.0
 
 
 def _stringify_value(val: Any) -> str:
@@ -207,244 +248,172 @@ def _stringify_value(val: Any) -> str:
     return str(val).strip()
 
 
-def _parse_float(val: Any) -> float | None:
-    if val is None or str(val).strip() == "":
-        return None
-    cleaned = re.sub(r"[^\d.]", "", str(val))
-    if not cleaned or cleaned == ".":
-        return None
-    try:
-        return float(cleaned)
-    except ValueError:
-        return None
-
-
-def _parse_int(val: Any) -> int | None:
-    if val is None or str(val).strip() == "":
-        return None
-    cleaned = re.sub(r"[^\d]", "", str(val))
-    if not cleaned:
-        return None
-    try:
-        return int(float(cleaned))
-    except ValueError:
-        return None
-
-
-def _parse_bool(val: Any) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return bool(val)
-    if isinstance(val, str):
-        return val.strip().lower() in {"true", "yes", "1", "accepted", "hired", "verified", "disregarded"}
-    return False
-
-
-def _parse_spend_usd(val: Any) -> float:
-    if val is None or str(val).strip() == "":
-        return 0.0
-    s = str(val).strip().lower().replace(",", "").replace("$", "")
-    match = re.search(r"(\d+(?:\.\d+)?)\s*([km])?", s)
-    if not match:
-        return 0.0
-    amount = float(match.group(1))
-    suffix = match.group(2)
-    if suffix == "k":
-        amount *= 1_000.0
-    elif suffix == "m":
-        amount *= 1_000_000.0
-    return amount
-
-
-def _extract_client_rating(block: str) -> str:
-    if not block:
+def _normalize_country(location_raw: str) -> str:
+    loc = re.sub(r"\s+", " ", (location_raw or "").strip())
+    if not loc or loc.lower() in {"not specified", "n/a", "remote", "unknown"}:
         return "Not specified"
-    m = re.search(
-        r"([0-5](?:\.\d{1,2})?)\s*(?:out of 5|/\s*5|stars?|rating)",
-        block,
-        re.IGNORECASE,
-    )
-    if m:
-        return f"{m.group(1)} / 5"
-    m_inline = re.search(r"\bVerified\s+([0-5](?:\.\d{1,2})?)\b", block, re.IGNORECASE)
-    if m_inline:
-        return f"{m_inline.group(1)} / 5"
-    m2 = re.search(r"\bRating\s*[:\-]?\s*([0-5](?:\.\d{1,2})?)\b", block, re.IGNORECASE)
+
+    country_map = {
+        "us": "United States",
+        "u.s.": "United States",
+        "u.s.a.": "United States",
+        "usa": "United States",
+        "united states": "United States",
+        "uk": "United Kingdom",
+        "u.k.": "United Kingdom",
+        "united kingdom": "United Kingdom",
+        "ca": "Canada",
+        "canada": "Canada",
+        "au": "Australia",
+        "australia": "Australia",
+        "in": "India",
+        "india": "India",
+        "de": "Germany",
+        "germany": "Germany",
+        "fr": "France",
+        "france": "France",
+        "ae": "United Arab Emirates",
+        "uae": "United Arab Emirates",
+        "united arab emirates": "United Arab Emirates",
+        "sa": "Saudi Arabia",
+        "saudi arabia": "Saudi Arabia",
+        "sg": "Singapore",
+        "singapore": "Singapore",
+        "nl": "Netherlands",
+        "netherlands": "Netherlands",
+        "ph": "Philippines",
+        "philippines": "Philippines",
+        "pk": "Pakistan",
+        "pakistan": "Pakistan",
+    }
+
+    low = loc.lower()
+    if low in country_map:
+        return country_map[low]
+
+    parts = [p.strip() for p in loc.split(",") if p.strip()]
+    if len(parts) >= 2:
+        last_low = parts[-1].lower()
+        if last_low in country_map:
+            return country_map[last_low]
+        return parts[-1].title()
+
+    return loc.title()
+
+
+def _extract_client_rating(text: str) -> str:
+    if not text:
+        return "Not specified"
+    m1 = re.search(r"([0-5](?:\.\d+)?)\s*(?:out\s+of\s+5|/5|★|stars?)", text, re.IGNORECASE)
+    if m1:
+        return f"{m1.group(1)} / 5"
+    m2 = re.search(r"\b(?:Rating|Client\s+rating)\s*[:\-]?\s*([0-5](?:\.\d+)?)\b", text, re.IGNORECASE)
     if m2:
         return f"{m2.group(1)} / 5"
     return "Not specified"
 
 
-def _extract_payment_verification(block: str) -> tuple[bool, str]:
-    low = (block or "").lower()
-    verified = (
-        "payment verified" in low
-        or "verified payment" in low
-        or bool(re.search(r"\bverified\s+[0-5](?:\.\d{1,2})?\b", low))
-    )
+def _extract_payment_verification(text: str) -> tuple[bool, str]:
+    low = (text or "").lower()
+    verified = ("payment verified" in low) and ("unverified" not in low) and ("not verified" not in low)
     since_match = re.search(
-        r"(?:Member\s+since|Joined|Using\s+Upwork\s+since)\s*[:\-]?\s*([A-Za-z]+\s+\d{4}|\d{4})",
-        block or "",
+        r"Member\s+since\s+([A-Za-z]{3,9}\s+\d{1,2},\s+\d{4}|[A-Za-z]{3,9}\s+\d{4}|\d{4})",
+        text or "",
         re.IGNORECASE,
     )
     member_since = since_match.group(1).strip() if since_match else "Not specified"
     return verified, member_since
 
 
-def _strip_metadata_from_scope(text: str) -> str:
-    if not text:
-        return ""
-    cleaned_lines: list[str] = []
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        low = line.lower()
-        if any(
-            pat in low
-            for pat in (
-                "payment verified",
-                "payment unverified",
-                "verified payment",
-                "out of 5",
-                "total spent",
-                "member since",
-                "proposals:",
-                "connects",
-                "posted ",
-                "est. budget",
-                "fixed price",
-                "fixed-price",
-                "http://",
-                "https://",
-            )
-        ):
-            continue
-        cleaned_lines.append(line)
-
-    joined = " ".join(cleaned_lines)
-    joined = re.sub(r"https?://\S+", "", joined)
-
-    # Strip leading Upwork summary metadata prefixes such as:
-    # "Verified 5.0 $300+ spent Location Saudi Arabia Expert $10.00 ..."
-    joined = re.sub(
-        r"^(?:Payment\s+(?:Un)?Verified|Verified)\s*(?:[0-5](?:\.\d{1,2})?)?\s*",
-        "",
-        joined,
-        flags=re.IGNORECASE,
-    )
-    joined = re.sub(
-        r"^\$?\s*[\d,]+(?:\.\d+)?\s*[km]?\+?\s*(?:spent|total spent)?\s*",
-        "",
-        joined,
-        flags=re.IGNORECASE,
-    )
-    joined = re.sub(
-        r"^Location\s+[A-Za-z ,]+?(?=\s+(?:Entry[\s-]?Level|Intermediate|Expert|\$|[A-Z][a-z]+))",
-        "",
-        joined,
-        flags=re.IGNORECASE,
-    )
-    joined = re.sub(
-        r"^(?:Entry[\s-]?Level|Intermediate|Expert)\s+(?:\$[\d,]+(?:\.\d+)?(?:\s*/\s*hr)?\s*)?",
-        "",
-        joined,
-        flags=re.IGNORECASE,
-    )
-    joined = re.sub(r"^\$[\d,]+(?:\.\d+)?(?:\s*/\s*hr)?\s+", "", joined)
-
-    # Strip remaining inline metadata chunks
-    joined = re.sub(r"\bVerified\s+[0-5](?:\.\d{1,2})?\b", "", joined, flags=re.IGNORECASE)
-    joined = re.sub(r"\$\s*[\d,]+(?:\.\d+)?\s*[km]?\+?\s*(?:spent|total spent)", "", joined, flags=re.IGNORECASE)
-    joined = re.sub(r"\bLocation\s+[A-Za-z ,]+?(?=\s+(?:Entry[\s-]?Level|Intermediate|Expert|\$|[A-Z]))", "", joined, flags=re.IGNORECASE)
-    joined = re.sub(r"\b[0-5](?:\.\d{1,2})?\s*(?:out of 5|/\s*5|stars?)\b", "", joined, flags=re.IGNORECASE)
-    joined = re.sub(r"\b(?:Payment\s+(?:Un)?Verified|Member\s+since\s+[A-Za-z0-9 ,]+)\b", "", joined, flags=re.IGNORECASE)
-    joined = re.sub(r"\b(?:Proposals?|Connects?)\s*[:\-]?\s*(?:Less\s+than\s+5|\d+(?:\s*(?:to|-)\s*\d+)?\+?)\b", "", joined, flags=re.IGNORECASE)
-    joined = re.sub(r"\b(?:Est\.\s*budget|Fixed(?:-|\s)price)\s*[:\-]?\s*\$[\d,]+(?:\.\d+)?\b", "", joined, flags=re.IGNORECASE)
-    joined = re.sub(r"\$\s*\d+(?:\.\d+)?\s*/\s*hr\b", "", joined, flags=re.IGNORECASE)
-    joined = re.sub(r"\b(?:Entry[\s-]?Level|Intermediate|Expert)\b", "", joined, flags=re.IGNORECASE)
-    joined = re.sub(r"\s{2,}", " ", joined).strip(" -|•,;")
-    return joined
-
-
-def _normalize_country(location: str) -> str:
-    cleaned = (location or "").strip()
-    if not cleaned or cleaned.lower() in {"unknown", "n/a", "remote", "not specified"}:
-        return "Not specified"
-    upper = cleaned.upper()
-    if upper in COUNTRY_CODE_MAP:
-        return COUNTRY_CODE_MAP[upper]
-    for code, full_name in COUNTRY_CODE_MAP.items():
-        if re.search(rf"\b{re.escape(code)}\b", upper):
-            return full_name
-    return cleaned
-
-
 def _extract_experience_level(text: str) -> str:
     low = (text or "").lower()
-    if re.search(r"\b(entry[\s-]?level|junior|beginner)\b", low):
+    if re.search(r"\bentry[\s-]?level\b", low):
         return "Entry Level"
-    if re.search(r"\b(expert|senior|lead|principal|seasoned)\b", low):
-        return "Expert"
-    if re.search(r"\b(intermediate|mid[\s-]?level)\b", low):
+    if re.search(r"\bintermediate\b", low):
         return "Intermediate"
+    if re.search(r"\bexpert\b", low):
+        return "Expert"
     return "Not specified"
 
 
 def _extract_project_type(text: str, job_type: str) -> str:
     low = (text or "").lower()
-    if re.search(r"\b(ongoing|long[\s-]?term|retainer|continuous|weekly|monthly)\b", low):
-        return "Ongoing Project"
-    if re.search(r"\b(presentation|pitch\s*deck|slide\s*deck|powerpoint|google\s*slides|keynote)\b", low):
+    if "presentation" in low or "pitch deck" in low or "powerpoint" in low or "google slides" in low:
         return "Presentation Design"
-    if re.search(r"\b(logo|brand\s*identity|graphic\s*design|banner|flyer|social\s*media)\b", low):
-        return "Graphic / Brand Design"
-    if re.search(r"\b(one[\s-]?time|single\s*project|quick\s*task|fixed[\s-]?scope)\b", low):
-        return "One-Time Project"
-    return "Hourly Engagement" if job_type == "hourly" else "Fixed-Scope Project"
+    if "ongoing" in low or "long term" in low or "long-term" in low:
+        return "Ongoing Project"
+    if "one-time" in low or "one time" in low or "single" in low:
+        return "One-time Project"
+    return "Hourly Contract" if job_type == "hourly" else "Fixed-price Project"
 
 
-def _build_bullet_summary_fallback(title: str, description: str) -> str:
-    clean_scope = _strip_metadata_from_scope(description) or re.sub(r"\s+", " ", (description or "").strip())
-    if not clean_scope:
-        return f"• {(title or 'Not specified').strip()}"
+def _strip_metadata_from_scope(raw_text: str) -> str:
+    text = html.unescape(raw_text or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return ""
 
-    # Split on existing bullet symbols or sentence boundaries
-    raw_chunks = re.split(r"\s*•\s*|(?<=[.!?])\s+(?=[A-Z])", clean_scope)
-    points: list[str] = []
-    for chunk in raw_chunks:
-        item = _strip_metadata_from_scope(chunk).strip(" :-•")
-        if len(item) < 10:
-            continue
-        if len(item) > 130:
-            item = item[:127].rsplit(" ", 1)[0].strip() + "..."
-        points.append(f"• {item}")
-        if len(points) >= 5:
-            break
+    patterns_to_remove = [
+        r"\b(?:Featured\s+)?Posted\s+\d+\s*(?:minute|min|hour|hr|day|week|month)s?\s+ago\b",
+        r"\bPayment\s+(?:unverified|verified|not\s+verified)\b",
+        r"\bMember\s+since\s+[A-Za-z]{3,9}\s+\d{1,2},\s+\d{4}\b",
+        r"\bMember\s+since\s+[A-Za-z]{3,9}\s+\d{4}\b",
+        r"\b\d+(?:\.\d+)?\s*(?:out\s+of\s+5|/5)\s*(?:of\s+\d+\s+reviews?)?\b",
+        r"\b\d+\s+reviews?\b",
+        r"\b\$\s*[\d,]+(?:\.\d+)?\s*[km]?\+?\s*(?:total\s+spent|spent)\b",
+        r"\bEst\.\s*budget\s*:\s*\$[\d,]+(?:\.\d+)?\b",
+        r"\bFixed(?:-|\s)price\b",
+        r"\bHourly\s*:\s*\$[\d,.]+(?:\s*-\s*\$[\d,.]+)?(?:/hr)?\b",
+        r"\bEst\.\s*time\s*:\s*[^.,;]+",
+        r"\b(?:Less\s+than\s+5|\d+\s*(?:to|-)\s*\d+|\d+\+?)\s+proposals?\b",
+        r"\bProposals?\s*:\s*(?:Less\s+than\s+5|\d+\s*(?:to|-)\s*\d+|\d+\+?)\b",
+        r"\b\d+\s+connects?\b",
+        r"\bLocation\s+[A-Za-z ,]+?(?=\s+(?:Entry[\s-]?Level|Intermediate|Expert|\$|[A-Z][a-z]+|\Z))",
+        r"\b(?:Entry[\s-]?Level|Intermediate|Expert)\b",
+    ]
 
-    if not points:
-        fallback_txt = clean_scope[:130].rsplit(" ", 1)[0].strip()
-        return f"• {fallback_txt}..." if len(clean_scope) > 130 else f"• {clean_scope}"
+    cleaned = text
+    for pat in patterns_to_remove:
+        cleaned = re.sub(pat, " ", cleaned, flags=re.IGNORECASE)
 
-    return "\n".join(points)
+    cleaned = re.sub(r"\s*[|•·]\s*", " ", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,.-")
+    return cleaned
 
 
-def condense_scope_into_pointers(title: str, description: str) -> str:
-    clean_scope = _strip_metadata_from_scope(description) or re.sub(r"\s+", " ", (description or "").strip())
+def _build_bullet_summary_fallback(title: str, clean_scope: str) -> str:
+    source = clean_scope.strip() or (title or "").strip()
+    if not source:
+        return "• Scope details not provided in listing."
+
+    parts = [
+        p.strip(" •●▪▸-")
+        for p in re.split(r"(?<=[.!?])\s+|\s*[•●▪▸]\s*|\s*;\s*", source)
+        if len(p.strip(" •●▪▸-")) >= 12
+    ]
+    if not parts:
+        parts = [source[:180].strip()]
+
+    bullets: list[str] = []
+    for part in parts[:5]:
+        clipped = part if len(part) <= 155 else part[:152].rsplit(" ", 1)[0] + "..."
+        bullets.append(f"• {clipped}")
+    return "\n".join(bullets)
+
+
+def condense_scope_into_pointers(title: str, clean_scope: str) -> str:
     fallback = _build_bullet_summary_fallback(title, clean_scope)
-
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
-    if not api_key or genai is None or types is None or not clean_scope:
+    if not clean_scope.strip() or not api_key or genai is None or types is None:
         return fallback
 
     prompt = (
-        "Read the full job scope below and condense the actual work, deliverables, and requirements into 3 to 5 concise bullet points.\n"
-        "Strict rules:\n"
-        "1. Every line must start with '• '.\n"
-        "2. Do NOT include client spendings, client country/location, budget/rate dollar amounts, client ratings, payment verification, or proposal counts.\n"
-        "3. Keep each bullet short, clear, and focused strictly on the work to be done.\n\n"
-        f"Job Title: {title or 'Not specified'}\n"
+        "Summarize what the client wants in 3 to 5 crisp, scannable bullet points.\n"
+        "Rules:\n"
+        "- Focus strictly on deliverables, goals, requirements, and client expectations.\n"
+        "- Do NOT include payment verification, member since, rating, spend, proposals, connects, or budget numbers.\n"
+        "- Start each line with '• '.\n\n"
+        f"Job Title: {title}\n"
         f"Full Scope:\n{clean_scope}"
     )
 
@@ -1138,11 +1107,19 @@ def parse_bulk_jobs_text(bulk_text: str, bulk_html: str = "") -> list[dict[str, 
         )
         proposals = prop_match.group(1).strip() if prop_match else "Not specified"
 
-        loc_match = re.search(r"\bLocation\s+([A-Za-z ,]+?)(?=\s+(?:Entry[\s-]?Level|Intermediate|Expert|\$|[A-Z]))", block, re.IGNORECASE)
+        loc_match = re.search(
+            r"\bLocation\s+([A-Za-z ,]+?)(?=\s+(?:Entry[\s-]?Level|Intermediate|Expert|\$|[A-Z]))",
+            block,
+            re.IGNORECASE,
+        )
         if not loc_match:
             loc_match = re.search(r"(?:Location|Client location|Country)\s*[:\-]?\s*([A-Za-z ,]+)", block, re.IGNORECASE)
         if not loc_match:
-            loc_match = re.search(r"spent\s+([A-Z]{2,3}|United States|United Kingdom|India|Canada|Australia|Saudi Arabia)\b", block, re.IGNORECASE)
+            loc_match = re.search(
+                r"spent\s+([A-Z]{2,3}|United States|United Kingdom|India|Canada|Australia|Saudi Arabia)\b",
+                block,
+                re.IGNORECASE,
+            )
         location = loc_match.group(1).strip() if loc_match else "Not specified"
         client_country = _normalize_country(location)
 
@@ -1153,7 +1130,7 @@ def parse_bulk_jobs_text(bulk_text: str, bulk_html: str = "") -> list[dict[str, 
         skills = _extract_skills_from_block(f"{title} {clean_scope}")
         experience_level = _extract_experience_level(f"{title} {raw_desc}")
         project_type = _extract_project_type(f"{title} {clean_scope}", job_type)
-        summary = condense_scope_into_pointers(title, clean_scope)
+        summary = _build_bullet_summary_fallback(title, clean_scope)
 
         candidate = {
             "title": title,
@@ -1324,7 +1301,7 @@ def score_jobs_with_gemini(
                     "posted_label": j.get("posted_label", "Not specified"),
                     "description": str(j.get("description", ""))[:260],
                 }
-                for j in candidates[:60]
+                for j in candidates[:40]
             ]
 
             prompt = (
@@ -2695,14 +2672,16 @@ def bulk_paste_route():
     if batch_ids:
         all_jobs = load_jobs()
         batch_set = set(batch_ids)
+        changed = False
         for job in all_jobs:
             if str(job.get("id")) in batch_set:
-                job["summary"] = condense_scope_into_pointers(
+                job["summary"] = _build_bullet_summary_fallback(
                     str(job.get("title") or ""),
                     str(job.get("description") or ""),
                 )
-        save_jobs(all_jobs)
-        score_jobs_with_gemini(all_jobs, target_ids=batch_set)
+                changed = True
+        if changed:
+            save_jobs(all_jobs)
     return redirect(url_for("index", batch_cnt=str(batch_cnt)))
 
 
