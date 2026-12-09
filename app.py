@@ -4,6 +4,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote_plus
 
 from flask import Flask, redirect, render_template_string, request, send_file, url_for
 
@@ -28,16 +29,26 @@ FILTERS_FILE = BASE_DIR / "filters.json"
 EXAMPLES_FILE = BASE_DIR / "proposal_examples.json"
 BATCH_FILE = BASE_DIR / "latest_batch.json"
 
+GEMINI_MODEL_ID = "gemini-2.5-flash-lite"
+
 EXCEL_HEADERS = [
     "id",
     "title",
     "description",
+    "summary",
+    "job_url",
+    "hires_info",
+    "has_hires",
     "job_type",
     "budget",
     "hourly_rate",
+    "avg_hourly_rate",
     "client_spend",
     "proposals",
     "location",
+    "client_country",
+    "experience_level",
+    "project_type",
     "connects",
     "posted_minutes_ago",
     "posted_label",
@@ -47,6 +58,7 @@ EXCEL_HEADERS = [
     "prospect_tier",
     "prospect_reason",
     "proposal_draft",
+    "client_expectation_summary",
 ]
 
 ALLOWED_SORTS = {
@@ -56,7 +68,7 @@ ALLOWED_SORTS = {
     "proposals_high",
 }
 
-ALLOWED_TABS = {"all", "high_prospect", "low_prospect"}
+ALLOWED_TABS = {"all", "high_prospect", "low_prospect", "hired"}
 
 EMPTY_FILTERS: dict[str, str] = {
     "include_keywords": "",
@@ -70,6 +82,29 @@ EMPTY_FILTERS: dict[str, str] = {
     "min_connects": "",
     "max_connects": "",
     "sort_by": "posted_newest",
+}
+
+COUNTRY_CODE_MAP: dict[str, str] = {
+    "US": "United States",
+    "USA": "United States",
+    "UK": "United Kingdom",
+    "GBR": "United Kingdom",
+    "IN": "India",
+    "IND": "India",
+    "CA": "Canada",
+    "CAN": "Canada",
+    "AU": "Australia",
+    "AUS": "Australia",
+    "DE": "Germany",
+    "FR": "France",
+    "AE": "United Arab Emirates",
+    "UAE": "United Arab Emirates",
+    "SG": "Singapore",
+    "NL": "Netherlands",
+    "ES": "Spain",
+    "IT": "Italy",
+    "BR": "Brazil",
+    "JOR": "Jordan",
 }
 
 
@@ -111,7 +146,7 @@ def _parse_bool(val: Any) -> bool:
     if isinstance(val, (int, float)):
         return bool(val)
     if isinstance(val, str):
-        return val.strip().lower() in {"true", "yes", "1", "accepted"}
+        return val.strip().lower() in {"true", "yes", "1", "accepted", "hired"}
     return False
 
 
@@ -131,14 +166,173 @@ def _parse_spend_usd(val: Any) -> float:
     return amount
 
 
-def _parse_proposal_count(val: Any) -> int:
-    if isinstance(val, (int, float)):
-        return int(val)
-    if isinstance(val, str):
-        nums = [int(n) for n in re.findall(r"\d+", val.replace(",", ""))]
-        if nums:
-            return nums[0]
-    return 0
+def _normalize_country(location: str) -> str:
+    cleaned = (location or "").strip()
+    if not cleaned or cleaned.lower() in {"unknown", "n/a", "remote"}:
+        return "Not specified"
+    upper = cleaned.upper()
+    if upper in COUNTRY_CODE_MAP:
+        return COUNTRY_CODE_MAP[upper]
+    for code, full_name in COUNTRY_CODE_MAP.items():
+        if re.search(rf"\b{re.escape(code)}\b", upper):
+            return full_name
+    return cleaned
+
+
+def _extract_experience_level(text: str) -> str:
+    low = (text or "").lower()
+    if re.search(r"\b(entry[\s-]?level|junior|beginner)\b", low):
+        return "Entry Level"
+    if re.search(r"\b(expert|senior|lead|principal|seasoned)\b", low):
+        return "Expert"
+    if re.search(r"\b(intermediate|mid[\s-]?level)\b", low):
+        return "Intermediate"
+    return "Not specified"
+
+
+def _extract_project_type(text: str, job_type: str) -> str:
+    low = (text or "").lower()
+    if re.search(r"\b(ongoing|long[\s-]?term|retainer|continuous|weekly|monthly)\b", low):
+        return "Ongoing Project"
+    if re.search(r"\b(presentation|pitch\s*deck|slide\s*deck|powerpoint|google\s*slides|keynote)\b", low):
+        return "Presentation Design"
+    if re.search(r"\b(logo|brand\s*identity|graphic\s*design|banner|flyer|social\s*media)\b", low):
+        return "Graphic / Brand Design"
+    if re.search(r"\b(one[\s-]?time|single\s*project|quick\s*task|fixed[\s-]?scope)\b", low):
+        return "One-Time Project"
+    return "Hourly Engagement" if job_type == "hourly" else "Fixed-Scope Project"
+
+
+def _build_job_summary(title: str, description: str) -> str:
+    clean_desc = re.sub(r"\s+", " ", (description or "").strip())
+    if not clean_desc:
+        return (title or "Upwork job posting").strip()
+    sentences = re.split(r"(?<=[.!?])\s+", clean_desc)
+    summary = " ".join(sentences[:2]).strip()
+    if len(summary) > 260:
+        summary = summary[:257].rsplit(" ", 1)[0].strip() + "..."
+    return summary
+
+
+def _compute_avg_hourly_rate(job: dict[str, Any]) -> str:
+    explicit_avg = str(job.get("avg_hourly_rate") or "").strip()
+    if explicit_avg:
+        return explicit_avg
+
+    hourly_val = _parse_float(job.get("hourly_rate"))
+    if hourly_val is not None and hourly_val > 0:
+        return f"${hourly_val:.2f}/hr (Client expected rate)"
+
+    budget_val = _parse_float(job.get("budget"))
+    if budget_val is not None and budget_val > 0:
+        est_hours = 4.0 if budget_val <= 150 else (10.0 if budget_val <= 500 else 20.0)
+        est_rate = budget_val / est_hours
+        return f"~${est_rate:.2f}/hr est. (from ${budget_val:.0f} fixed budget / ~{est_hours:.0f}h)"
+
+    return "Not specified"
+
+
+def _proposal_sort_rank(val: Any) -> tuple[int, int]:
+    """
+    Orders Upwork proposal ranges cleanly for Low-to-High sorting:
+      1. Less than 5
+      2. 5 to 10
+      3. 10 to 15
+      4. 15 to 20
+      5. 20 to 50
+      6. 50+
+    Returns (tier_rank, secondary_number).
+    """
+    raw = str(val or "").strip().lower().replace(",", "")
+    if not raw or raw in {"0", "none", "n/a"}:
+        return (1, 0)
+
+    if "less than 5" in raw or "< 5" in raw or "<5" in raw:
+        return (1, 1)
+
+    range_match = re.search(r"(\d+)\s*(?:to|-)\s*(\d+)", raw)
+    if range_match:
+        low_n = int(range_match.group(1))
+        high_n = int(range_match.group(2))
+        if high_n <= 5:
+            return (1, low_n)
+        if low_n >= 5 and high_n <= 10:
+            return (2, low_n)
+        if low_n >= 10 and high_n <= 15:
+            return (3, low_n)
+        if low_n >= 15 and high_n <= 20:
+            return (4, low_n)
+        if low_n >= 20 and high_n <= 50:
+            return (5, low_n)
+        if low_n >= 50:
+            return (6, low_n)
+        return (3, low_n)
+
+    if "+" in raw or "50+" in raw:
+        nums = [int(n) for n in re.findall(r"\d+", raw)]
+        top_n = nums[0] if nums else 50
+        if top_n >= 50:
+            return (6, top_n)
+        if top_n >= 20:
+            return (5, top_n)
+        if top_n >= 15:
+            return (4, top_n)
+        if top_n >= 10:
+            return (3, top_n)
+        if top_n >= 5:
+            return (2, top_n)
+        return (1, top_n)
+
+    nums = [int(n) for n in re.findall(r"\d+", raw)]
+    if nums:
+        n = nums[0]
+        if n < 5:
+            return (1, n)
+        if n <= 10:
+            return (2, n)
+        if n <= 15:
+            return (3, n)
+        if n <= 20:
+            return (4, n)
+        if n <= 50:
+            return (5, n)
+        return (6, n)
+
+    return (1, 0)
+
+
+def _extract_job_url(block: str, title: str) -> str:
+    url_match = re.search(r"https?://(?:www\.)?upwork\.com/jobs/[^\s)\]>]+", block, re.IGNORECASE)
+    if url_match:
+        return url_match.group(0).rstrip(".,;")
+
+    key_match = re.search(r"(~0[12]\d{16,20})", block)
+    if key_match:
+        return f"https://www.upwork.com/jobs/{key_match.group(1)}"
+
+    query = quote_plus((title or "Upwork job").strip()[:120])
+    return f"https://www.upwork.com/nx/search/jobs/?q={query}"
+
+
+def _extract_hires_info(block: str) -> tuple[bool, str]:
+    hire_num_match = re.search(r"\b(?:Hires?)\s*[:\-]?\s*(\d+)\b", block, re.IGNORECASE)
+    if hire_num_match:
+        count = int(hire_num_match.group(1))
+        if count > 0:
+            label = f"{count} {'hire' if count == 1 else 'hires'}"
+            return True, label
+
+    rev_hire_match = re.search(r"\b(\d+)\s+hires?\b", block, re.IGNORECASE)
+    if rev_hire_match:
+        count = int(rev_hire_match.group(1))
+        if count > 0:
+            label = f"{count} {'hire' if count == 1 else 'hires'}"
+            return True, label
+
+    if re.search(r"\b(?:Hired|Client\s+hired|Freelancer\s+hired)\b", block, re.IGNORECASE):
+        return True, "Hired"
+
+    return False, ""
 
 
 def _parse_posted_minutes(job: dict[str, Any]) -> int:
@@ -203,16 +397,42 @@ def _normalize_job_record(raw: dict[str, Any], idx: int = 0) -> dict[str, Any]:
     posted_label = str(raw.get("posted_label") or raw.get("posted_ago") or "").strip() or "just now"
     posted_mins = _parse_posted_minutes({**raw, "posted_label": posted_label})
 
-    return {
+    title = str(raw.get("title") or "").strip()
+    description = str(raw.get("description") or "").strip()
+    combined_text = f"{title} {description} {' '.join(skills_list)}"
+
+    job_url = str(raw.get("job_url") or "").strip()
+    if not job_url:
+        job_url = _extract_job_url(combined_text, title)
+
+    inferred_hired, inferred_label = _extract_hires_info(combined_text)
+    has_hires = _parse_bool(raw.get("has_hires")) or inferred_hired
+    hires_info = str(raw.get("hires_info") or "").strip() or (inferred_label if has_hires else "")
+
+    location = str(raw.get("location") or "Unknown").strip() or "Unknown"
+    client_country = str(raw.get("client_country") or "").strip() or _normalize_country(location)
+    experience_level = str(raw.get("experience_level") or "").strip() or _extract_experience_level(combined_text)
+    project_type = str(raw.get("project_type") or "").strip() or _extract_project_type(combined_text, job_type)
+    summary = str(raw.get("summary") or "").strip() or _build_job_summary(title, description)
+
+    normalized = {
         "id": _make_job_id(raw, idx),
-        "title": str(raw.get("title") or "").strip(),
-        "description": str(raw.get("description") or "").strip(),
+        "title": title,
+        "description": description,
+        "summary": summary,
+        "job_url": job_url,
+        "hires_info": hires_info,
+        "has_hires": has_hires,
         "job_type": job_type,
         "budget": budget_val,
         "hourly_rate": hourly_val,
+        "avg_hourly_rate": "",
         "client_spend": _parse_spend_usd(raw.get("client_spend")),
         "proposals": str(raw.get("proposals") if raw.get("proposals") is not None else "0").strip(),
-        "location": str(raw.get("location") or "Unknown").strip() or "Unknown",
+        "location": location,
+        "client_country": client_country,
+        "experience_level": experience_level,
+        "project_type": project_type,
         "connects": _parse_int(raw.get("connects")),
         "posted_minutes_ago": posted_mins,
         "posted_label": posted_label,
@@ -222,24 +442,15 @@ def _normalize_job_record(raw: dict[str, Any], idx: int = 0) -> dict[str, Any]:
         "prospect_tier": str(raw.get("prospect_tier") or "").strip().lower(),
         "prospect_reason": str(raw.get("prospect_reason") or "").strip(),
         "proposal_draft": str(raw.get("proposal_draft") or "").strip(),
+        "client_expectation_summary": str(raw.get("client_expectation_summary") or "").strip(),
     }
-
-
-def _read_legacy_json_jobs() -> list[dict[str, Any]]:
-    if not JOBS_JSON_FILE.exists():
-        return []
-    try:
-        with JOBS_JSON_FILE.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-        items = data if isinstance(data, list) else (data.get("jobs", []) if isinstance(data, dict) else [])
-        return [_normalize_job_record(item, i) for i, item in enumerate(items) if isinstance(item, dict)]
-    except (json.JSONDecodeError, OSError):
-        return []
+    normalized["avg_hourly_rate"] = str(raw.get("avg_hourly_rate") or "").strip() or _compute_avg_hourly_rate(normalized)
+    return normalized
 
 
 def load_jobs() -> list[dict[str, Any]]:
     if openpyxl is None:
-        return _read_legacy_json_jobs()
+        return []
 
     if not EXCEL_FILE.exists():
         save_jobs([])
@@ -284,12 +495,20 @@ def save_jobs(jobs: list[dict[str, Any]]) -> None:
             job.get("id", ""),
             job.get("title", ""),
             job.get("description", ""),
+            job.get("summary", ""),
+            job.get("job_url", ""),
+            job.get("hires_info", ""),
+            "TRUE" if job.get("has_hires") else "FALSE",
             job.get("job_type", ""),
             job.get("budget") if job.get("budget") is not None else "",
             job.get("hourly_rate") if job.get("hourly_rate") is not None else "",
+            job.get("avg_hourly_rate", ""),
             job.get("client_spend", 0.0),
             job.get("proposals", "0"),
             job.get("location", "Unknown"),
+            job.get("client_country", ""),
+            job.get("experience_level", ""),
+            job.get("project_type", ""),
             job.get("connects") if job.get("connects") is not None else "",
             job.get("posted_minutes_ago", 999999),
             job.get("posted_label", "just now"),
@@ -299,6 +518,7 @@ def save_jobs(jobs: list[dict[str, Any]]) -> None:
             job.get("prospect_tier", ""),
             job.get("prospect_reason", ""),
             job.get("proposal_draft", ""),
+            job.get("client_expectation_summary", ""),
         ]
         ws.append(row_values)
 
@@ -306,7 +526,6 @@ def save_jobs(jobs: list[dict[str, Any]]) -> None:
 
 
 def load_batch_ids() -> list[str] | None:
-    """Returns list of job IDs from the most recent bulk paste, or None if no batch has been set."""
     if not BATCH_FILE.exists():
         return None
     try:
@@ -325,7 +544,6 @@ def save_batch_ids(job_ids: list[str]) -> None:
 
 
 def get_active_batch_jobs(all_jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Returns only the jobs from the most recent bulk paste so prior pastes do not re-appear."""
     batch_ids = load_batch_ids()
     if batch_ids is None:
         return []
@@ -447,10 +665,14 @@ def filter_and_sort_jobs(jobs: list[dict[str, Any]], cfg: dict[str, str]) -> lis
             continue
 
         loc_val = norm["location"].strip().lower()
+        country_val = norm["client_country"].strip().lower()
         if allowed_locations:
-            if not loc_val or loc_val in ("n/a", "remote", "unknown"):
+            if (not loc_val or loc_val in ("n/a", "remote", "unknown")) and (not country_val or country_val == "not specified"):
                 continue
-            if not any(loc in loc_val or loc_val in loc for loc in allowed_locations):
+            if not any(
+                (loc in loc_val or loc_val in loc) or (loc in country_val or country_val in loc)
+                for loc in allowed_locations
+            ):
                 continue
 
         connects_val = norm["connects"]
@@ -464,7 +686,7 @@ def filter_and_sort_jobs(jobs: list[dict[str, Any]], cfg: dict[str, str]) -> lis
 
         enriched = dict(norm)
         enriched["_posted_mins"] = _parse_posted_minutes(norm)
-        enriched["_proposals_num"] = _parse_proposal_count(norm.get("proposals"))
+        enriched["_proposal_rank"] = _proposal_sort_rank(norm.get("proposals"))
         enriched["_spend_num"] = spend_val
         matched.append(enriched)
 
@@ -473,9 +695,9 @@ def filter_and_sort_jobs(jobs: list[dict[str, Any]], cfg: dict[str, str]) -> lis
     elif sort_by == "posted_oldest":
         matched.sort(key=lambda j: j["_posted_mins"], reverse=True)
     elif sort_by == "proposals_low":
-        matched.sort(key=lambda j: j["_proposals_num"], reverse=False)
+        matched.sort(key=lambda j: j["_proposal_rank"], reverse=False)
     elif sort_by == "proposals_high":
-        matched.sort(key=lambda j: j["_proposals_num"], reverse=True)
+        matched.sort(key=lambda j: j["_proposal_rank"], reverse=True)
 
     return matched
 
@@ -502,6 +724,31 @@ def _split_pasted_job_blocks(raw: str) -> list[str]:
             return blocks
 
     return [b.strip() for b in re.split(r"\n\s*\n+|\n\s*[-=]{3,}\s*\n", text) if len(b.strip()) >= 25]
+
+
+def _extract_skills_from_block(block: str) -> list[str]:
+    known_skills = [
+        "PowerPoint",
+        "Google Slides",
+        "Keynote",
+        "Presentation Design",
+        "Pitch Deck",
+        "Graphic Design",
+        "Brand Identity",
+        "Logo Design",
+        "Canva",
+        "Figma",
+        "Adobe Illustrator",
+        "Adobe Photoshop",
+        "InDesign",
+        "Infographics",
+        "Data Visualization",
+    ]
+    found: list[str] = []
+    for skill in known_skills:
+        if re.search(rf"\b{re.escape(skill)}\b", block, re.IGNORECASE):
+            found.append(skill)
+    return found
 
 
 def parse_bulk_jobs_text(bulk_text: str) -> list[dict[str, Any]]:
@@ -564,6 +811,8 @@ def parse_bulk_jobs_text(bulk_text: str) -> list[dict[str, Any]]:
             title = lines[0][:160]
 
         description = " ".join(desc_lines) if desc_lines else title
+        job_url = _extract_job_url(block, title)
+        has_hires, hires_info = _extract_hires_info(block)
 
         hourly_rate = None
         hourly_match = re.search(
@@ -592,34 +841,47 @@ def parse_bulk_jobs_text(bulk_text: str) -> list[dict[str, Any]]:
         client_spend = _parse_spend_usd(spend_match.group(1)) if spend_match else 0.0
 
         prop_match = re.search(
-            r"Proposals?\s*[:\-]?\s*(\d+(?:\s*(?:to|-)\s*\d+)?)",
+            r"Proposals?\s*[:\-]?\s*(Less\s+than\s+5|\d+\s*(?:to|-)\s*\d+|\d+\+?)",
             block,
             re.IGNORECASE,
         )
-        proposals = prop_match.group(1) if prop_match else "0"
+        proposals = prop_match.group(1).strip() if prop_match else "0"
 
-        loc_match = re.search(r"(?:Location|Client location)\s*[:\-]?\s*([A-Za-z ,]+)", block, re.IGNORECASE)
+        loc_match = re.search(r"(?:Location|Client location|Country)\s*[:\-]?\s*([A-Za-z ,]+)", block, re.IGNORECASE)
         if not loc_match:
-            loc_match = re.search(r"spent\s+([A-Z]{3}|United States|United Kingdom|India|Canada|Australia)\b", block)
+            loc_match = re.search(r"spent\s+([A-Z]{2,3}|United States|United Kingdom|India|Canada|Australia)\b", block)
         location = loc_match.group(1).strip() if loc_match else "Unknown"
+        client_country = _normalize_country(location)
 
         conn_match = re.search(r"(\d+)\s*connects?", block, re.IGNORECASE)
         connects = int(conn_match.group(1)) if conn_match else None
 
         job_type = "hourly" if (hourly_rate is not None or re.search(r"\bhourly\b", block, re.IGNORECASE)) else "fixed"
+        skills = _extract_skills_from_block(f"{title} {description}")
+        experience_level = _extract_experience_level(f"{title} {description}")
+        project_type = _extract_project_type(f"{title} {description}", job_type)
+        summary = _build_job_summary(title, description)
+
         candidate = {
             "title": title,
             "description": description,
+            "summary": summary,
+            "job_url": job_url,
+            "hires_info": hires_info,
+            "has_hires": has_hires,
             "job_type": job_type,
             "budget": budget,
             "hourly_rate": hourly_rate,
             "client_spend": client_spend,
             "proposals": proposals,
             "location": location,
+            "client_country": client_country,
+            "experience_level": experience_level,
+            "project_type": project_type,
             "connects": connects,
             "posted_minutes_ago": posted_mins,
             "posted_label": posted_label,
-            "skills": [],
+            "skills": skills,
             "accepted": False,
         }
         candidate["id"] = _make_job_id(candidate, len(parsed_jobs))
@@ -637,10 +899,6 @@ def parse_bulk_jobs_text(bulk_text: str) -> list[dict[str, Any]]:
 
 
 def replace_active_batch_jobs(bulk_text: str) -> tuple[int, list[str]]:
-    """
-    Parses the newly pasted jobs, merges unique records into upwork_jobs.xlsx for history,
-    and sets latest_batch.json to ONLY this pasted batch so previous jobs do not re-display.
-    """
     parsed_jobs = parse_bulk_jobs_text(bulk_text)
     if not parsed_jobs:
         save_batch_ids([])
@@ -656,6 +914,9 @@ def replace_active_batch_jobs(bulk_text: str) -> tuple[int, list[str]]:
         batch_ids.append(jid)
         if jid not in existing_by_id:
             existing_by_id[jid] = norm
+        else:
+            for field in ("job_url", "has_hires", "hires_info", "client_country", "experience_level", "project_type", "summary"):
+                existing_by_id[jid][field] = norm[field]
 
     save_jobs(list(existing_by_id.values()))
     save_batch_ids(batch_ids)
@@ -667,7 +928,7 @@ def _heuristic_prospect_score(job: dict[str, Any], accepted_jobs: list[dict[str,
     reasons: list[str] = []
 
     spend = _parse_spend_usd(job.get("client_spend"))
-    props = _parse_proposal_count(job.get("proposals"))
+    rank = _proposal_sort_rank(job.get("proposals"))[0]
     title_desc = f"{job.get('title', '')} {job.get('description', '')}".lower()
 
     if spend >= 1000:
@@ -680,10 +941,10 @@ def _heuristic_prospect_score(job: dict[str, Any], accepted_jobs: list[dict[str,
         score -= 10
         reasons.append("Low/unverified client spend")
 
-    if props <= 10:
+    if rank <= 2:
         score += 12
         reasons.append("Low competition")
-    elif props >= 50:
+    elif rank >= 6:
         score -= 12
         reasons.append("High proposal count")
 
@@ -731,7 +992,7 @@ def score_jobs_with_gemini(
                     "budget": j.get("budget"),
                     "hourly_rate": j.get("hourly_rate"),
                     "client_spend": j.get("client_spend"),
-                    "location": j.get("location", ""),
+                    "client_country": j.get("client_country", ""),
                     "connects": j.get("connects"),
                     "description": str(j.get("description", ""))[:260],
                 }
@@ -747,7 +1008,7 @@ def score_jobs_with_gemini(
                     "hourly_rate": j.get("hourly_rate"),
                     "client_spend": j.get("client_spend"),
                     "proposals": j.get("proposals", "0"),
-                    "location": j.get("location", ""),
+                    "client_country": j.get("client_country", ""),
                     "connects": j.get("connects"),
                     "posted_label": j.get("posted_label", ""),
                     "description": str(j.get("description", ""))[:260],
@@ -766,7 +1027,7 @@ def score_jobs_with_gemini(
 
             client = genai.Client(api_key=api_key)
             response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
+                model=GEMINI_MODEL_ID,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     system_instruction="You are a job-matching analyst. Respond strictly with a JSON array.",
@@ -828,6 +1089,63 @@ def score_jobs_with_gemini(
     return updated_fallback, fallback_msg
 
 
+def _fallback_client_expectation_summary(job: dict[str, Any]) -> str:
+    avg_rate = _compute_avg_hourly_rate(job)
+    summary_text = job.get("summary") or job.get("description") or job.get("title") or ""
+    short_exp = summary_text[:220].strip()
+    return (
+        f"Client Expectations: {short_exp}\n"
+        f"Average Hourly Rate: {avg_rate}"
+    )
+
+
+def generate_client_expectation_summary(job: dict[str, Any]) -> str:
+    avg_rate = _compute_avg_hourly_rate(job)
+    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not api_key or genai is None or types is None:
+        return _fallback_client_expectation_summary(job)
+
+    job_details = (
+        f"Title: {job.get('title', 'N/A')}\n"
+        f"Client Country: {job.get('client_country', 'N/A')}\n"
+        f"Job Type: {job.get('job_type', 'N/A')}\n"
+        f"Hourly Rate: {job.get('hourly_rate', 'N/A')}\n"
+        f"Fixed Budget: {job.get('budget', 'N/A')}\n"
+        f"Computed Average Hourly Rate: {avg_rate}\n"
+        f"Experience Level: {job.get('experience_level', 'N/A')}\n"
+        f"Project Type: {job.get('project_type', 'N/A')}\n"
+        f"Description: {job.get('description', '')}"
+    )
+
+    prompt = (
+        "Provide a concise 2-line summary of what the client is expecting and state the average hourly rate.\n"
+        "Format strictly as:\n"
+        "Client Expectations: <concise summary of deliverables, tone, timeline, and quality expectations>\n"
+        f"Average Hourly Rate: {avg_rate}\n\n"
+        f"Job Details:\n{job_details}"
+    )
+
+    try:
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model=GEMINI_MODEL_ID,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction="Be concise, clear, and accurate.",
+                temperature=0.3,
+            ),
+        )
+        text = (response.text or "").strip()
+        if text:
+            if "average hourly rate:" not in text.lower():
+                text = f"{text}\nAverage Hourly Rate: {avg_rate}"
+            return text
+    except Exception:
+        pass
+
+    return _fallback_client_expectation_summary(job)
+
+
 def _load_proposal_examples() -> str:
     if not EXAMPLES_FILE.exists():
         return ""
@@ -851,9 +1169,10 @@ def generate_proposal_text(job: dict[str, Any]) -> str:
     examples_text = _load_proposal_examples()
     job_details = (
         f"Title: {job.get('title', 'N/A')}\n"
-        f"Location: {job.get('location', 'N/A')}\n"
+        f"Client Country: {job.get('client_country', 'N/A')}\n"
         f"Fixed Budget: {job.get('budget', 'N/A')}\n"
         f"Hourly Rate: {job.get('hourly_rate', 'N/A')}\n"
+        f"Average Hourly Rate: {job.get('avg_hourly_rate', 'N/A')}\n"
         f"Client Spend: {job.get('client_spend', 'N/A')}\n"
         f"Proposals: {job.get('proposals', 'N/A')}\n"
         f"Description: {job.get('description', '')}"
@@ -870,7 +1189,7 @@ def generate_proposal_text(job: dict[str, Any]) -> str:
 
     client = genai.Client(api_key=api_key)
     response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
+        model=GEMINI_MODEL_ID,
         contents=prompt,
         config=types.GenerateContentConfig(
             system_instruction="You are a skilled presentation and visual designer writing clear, concise Upwork proposals.",
@@ -887,78 +1206,279 @@ FEED_TEMPLATE = """
   <meta charset="UTF-8" />
   <title>Upwork Team Job Filter &amp; Gemini Proposal Studio</title>
   <style>
-    body { font-family: Arial, sans-serif; margin: 24px; background: #0b1120; color: #e2e8f0; }
-    .header { max-width: 1360px; margin: 0 auto 20px auto; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-    .badge { background: #14532d; color: #86efac; font-size: 12px; padding: 4px 10px; border-radius: 999px; margin-left: 10px; }
+    :root {
+      --brand-mint: #D8E7E8;
+      --brand-navy: #16176B;
+      --brand-void: #080725;
+      --brand-blue: #0545D4;
+      --brand-slate: #689FB1;
+      --brand-terracotta: #9E6754;
+    }
+    body {
+      font-family: "Segoe UI", Arial, sans-serif;
+      margin: 24px;
+      background: var(--brand-void);
+      color: var(--brand-mint);
+      line-height: 1.5;
+    }
+    .header {
+      max-width: 1380px;
+      margin: 0 auto 20px auto;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      background: var(--brand-navy);
+      border: 1px solid var(--brand-slate);
+      border-radius: 12px;
+      padding: 16px 20px;
+    }
+    .badge {
+      background: var(--brand-slate);
+      color: var(--brand-void);
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-left: 10px;
+      font-weight: 700;
+    }
     .nav-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
     .btn-nav {
-      background: #1e293b; color: #f8fafc; border: 1px solid #334155; padding: 8px 14px;
-      border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 13px; cursor: pointer;
+      background: var(--brand-void);
+      color: var(--brand-mint);
+      border: 1px solid var(--brand-slate);
+      padding: 8px 14px;
+      border-radius: 8px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
     }
-    .btn-nav:hover { background: #334155; }
-    .layout { display: grid; grid-template-columns: 340px 1fr; gap: 24px; max-width: 1360px; margin: 0 auto; align-items: start; }
-    .panel { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
-    h3, h4 { margin-top: 0; color: #f8fafc; }
+    .btn-nav:hover { background: var(--brand-blue); color: var(--brand-mint); border-color: var(--brand-mint); }
+    .layout { display: grid; grid-template-columns: 330px 1fr; gap: 24px; max-width: 1380px; margin: 0 auto; align-items: start; }
+    .panel {
+      background: var(--brand-navy);
+      border: 1px solid var(--brand-slate);
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    h3, h4 { margin-top: 0; color: var(--brand-mint); }
+    h4 { font-size: 17px; margin-bottom: 6px; }
     .field { margin-bottom: 12px; }
-    .field label { display: block; font-size: 12px; font-weight: 600; color: #cbd5e1; margin-bottom: 4px; }
+    .field label { display: block; font-size: 12px; font-weight: 600; color: var(--brand-mint); margin-bottom: 4px; }
     .range-row { display: flex; gap: 8px; align-items: center; }
     input, select, textarea {
-      width: 100%; padding: 8px 10px; border: 1px solid #374151;
-      background: #0b1120; color: #f8fafc; border-radius: 8px; box-sizing: border-box; font-size: 13px;
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--brand-slate);
+      background: var(--brand-void);
+      color: var(--brand-mint);
+      border-radius: 8px;
+      box-sizing: border-box;
+      font-size: 13px;
     }
+    input::placeholder, textarea::placeholder { color: var(--brand-slate); }
     textarea { min-height: 110px; resize: vertical; }
     .btn-green {
-      background: #16a34a; color: #fff; border: none; padding: 10px 14px;
-      border-radius: 8px; cursor: pointer; font-weight: 600; width: 100%;
+      background: var(--brand-blue);
+      color: var(--brand-mint);
+      border: 1px solid var(--brand-slate);
+      padding: 10px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 700;
+      width: 100%;
     }
+    .btn-green:hover { background: var(--brand-slate); color: var(--brand-void); }
     .btn-blue {
-      background: #2563eb; color: #fff; border: none; padding: 8px 14px;
-      border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
+      background: var(--brand-blue);
+      color: var(--brand-mint);
+      border: 1px solid var(--brand-slate);
+      padding: 8px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
     }
+    .btn-blue:hover { background: var(--brand-slate); color: var(--brand-void); }
+    .btn-mini {
+      background: var(--brand-void);
+      color: var(--brand-mint);
+      border: 1px solid var(--brand-slate);
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .btn-mini:hover { background: var(--brand-blue); border-color: var(--brand-mint); }
+    .btn-link {
+      background: var(--brand-void);
+      color: var(--brand-mint);
+      border: 1px solid var(--brand-slate);
+      padding: 8px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+    }
+    .btn-link:hover { background: var(--brand-slate); color: var(--brand-void); }
     .btn-accept {
-      background: #0d9488; color: #fff; border: none; padding: 8px 12px;
-      border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
+      background: var(--brand-slate);
+      color: var(--brand-void);
+      border: none;
+      padding: 8px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 13px;
     }
     .btn-accepted {
-      background: #15803d; color: #dcfce7; border: 1px solid #4ade80; padding: 8px 12px;
-      border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
+      background: var(--brand-blue);
+      color: var(--brand-mint);
+      border: 1px solid var(--brand-mint);
+      padding: 8px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 13px;
     }
     .btn-clear {
-      background: #334155; color: #f8fafc; border: none; padding: 8px 12px;
-      border-radius: 8px; cursor: pointer; font-weight: 600; width: 100%; margin-top: 8px;
+      background: var(--brand-void);
+      color: var(--brand-mint);
+      border: 1px solid var(--brand-terracotta);
+      padding: 8px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 600;
+      width: 100%;
+      margin-top: 8px;
     }
+    .btn-clear:hover { background: var(--brand-terracotta); color: var(--brand-mint); }
     .top-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
     .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
     .tab-link {
-      padding: 8px 14px; border-radius: 8px; text-decoration: none; font-size: 13px; font-weight: 600;
-      background: #111827; color: #cbd5e1; border: 1px solid #1f2937;
+      padding: 8px 14px;
+      border-radius: 8px;
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 600;
+      background: var(--brand-navy);
+      color: var(--brand-mint);
+      border: 1px solid var(--brand-slate);
     }
-    .tab-link.active { background: #2563eb; color: #ffffff; border-color: #3b82f6; }
+    .tab-link.active {
+      background: var(--brand-blue);
+      color: var(--brand-mint);
+      border-color: var(--brand-mint);
+    }
     .sort-box { display: flex; align-items: center; gap: 8px; }
     .sort-box select { width: auto; min-width: 220px; }
-    .job-card { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 16px; margin-bottom: 14px; }
-    .job-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
-    .card-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-    .meta { font-size: 13px; color: #94a3b8; margin: 8px 0; display: flex; flex-wrap: wrap; gap: 14px; }
-    .desc { font-size: 13px; color: #cbd5e1; line-height: 1.45; margin: 10px 0; }
-    .tag { display: inline-block; background: #1e3a8a; color: #bfdbfe; font-size: 12px; padding: 3px 8px; border-radius: 999px; margin-right: 6px; margin-top: 4px; }
-    .fit-pill { display: inline-block; font-size: 12px; padding: 3px 9px; border-radius: 999px; font-weight: 600; }
-    .fit-high { background: #14532d; color: #86efac; }
-    .fit-low { background: #422006; color: #fde047; }
-    .status { font-size: 12px; color: #4ade80; margin-top: 8px; }
-    .err { font-size: 12px; color: #fca5a5; background: #450a0a; border: 1px solid #991b1b; padding: 10px; border-radius: 8px; margin-bottom: 12px; }
-    .proposal-box {
-      margin-top: 12px; background: #0b1120; border: 1px solid #334155;
-      border-radius: 8px; padding: 12px; white-space: pre-wrap; font-size: 13px; color: #e2e8f0;
+    .job-card {
+      background: var(--brand-navy);
+      border: 1px solid var(--brand-slate);
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 16px;
     }
-    .hint { font-size: 11px; color: #94a3b8; margin-top: 4px; }
+    .job-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; flex-wrap: wrap; }
+    .card-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .details-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(180px, 1fr));
+      gap: 10px 16px;
+      background: var(--brand-void);
+      border: 1px solid var(--brand-slate);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin: 12px 0;
+      font-size: 13px;
+    }
+    .detail-item strong { color: var(--brand-slate); display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
+    .detail-item span { color: var(--brand-mint); font-weight: 600; }
+    .summary-box {
+      background: var(--brand-void);
+      border-left: 4px solid var(--brand-slate);
+      border-radius: 8px;
+      padding: 11px 14px;
+      margin: 12px 0;
+      font-size: 13.5px;
+      line-height: 1.55;
+    }
+    .summary-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+    .summary-title { font-weight: 700; color: var(--brand-slate); font-size: 12px; text-transform: uppercase; letter-spacing: 0.4px; }
+    .expectation-box {
+      margin-top: 10px;
+      background: var(--brand-navy);
+      border: 1px solid var(--brand-slate);
+      border-radius: 8px;
+      padding: 10px 12px;
+      white-space: pre-wrap;
+      font-size: 13px;
+      color: var(--brand-mint);
+    }
+    .desc { font-size: 13.5px; color: var(--brand-mint); line-height: 1.6; margin: 10px 0; }
+    .tag {
+      display: inline-block;
+      background: var(--brand-void);
+      color: var(--brand-mint);
+      border: 1px solid var(--brand-slate);
+      font-size: 12px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      margin-right: 6px;
+      margin-top: 4px;
+    }
+    .fit-pill { display: inline-block; font-size: 12px; padding: 3px 9px; border-radius: 999px; font-weight: 700; }
+    .fit-high { background: var(--brand-blue); color: var(--brand-mint); border: 1px solid var(--brand-slate); }
+    .fit-low { background: var(--brand-terracotta); color: var(--brand-mint); }
+    .hired-pill {
+      display: inline-block;
+      font-size: 12px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-weight: 700;
+      background: var(--brand-slate);
+      color: var(--brand-void);
+      margin-left: 6px;
+    }
+    .status { font-size: 12px; color: var(--brand-mint); margin-top: 8px; }
+    .err {
+      font-size: 12px;
+      color: var(--brand-mint);
+      background: var(--brand-terracotta);
+      border: 1px solid var(--brand-mint);
+      padding: 10px;
+      border-radius: 8px;
+      margin-bottom: 12px;
+    }
+    .proposal-box {
+      margin-top: 12px;
+      background: var(--brand-void);
+      border: 1px solid var(--brand-slate);
+      border-radius: 8px;
+      padding: 12px;
+      white-space: pre-wrap;
+      font-size: 13px;
+      color: var(--brand-mint);
+    }
+    .hint { font-size: 11px; color: var(--brand-slate); margin-top: 4px; }
+    @media (max-width: 900px) {
+      .layout { grid-template-columns: 1fr; }
+      .details-grid { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
   <div class="header">
     <div>
       <h2 style="margin:0; display:inline-block;">Upwork Filtered Job Feed</h2>
-      <span class="badge">Current Paste Only + Excel History + Gemini Prospect Tabs</span>
+      <span class="badge">Visual Sculptors Theme + Client Insights + Summary</span>
     </div>
     <div class="nav-actions">
       <a class="btn-nav" href="{{ url_for('dashboard_page') }}">Dashboard</a>
@@ -1010,8 +1530,8 @@ FEED_TEMPLATE = """
         </div>
 
         <div class="field">
-          <label for="client_locations">Client Locations (comma-separated)</label>
-          <input id="client_locations" name="client_locations" type="text" value="{{ cfg.client_locations }}" placeholder="Enter locations..." />
+          <label for="client_locations">Client Locations / Countries (comma-separated)</label>
+          <input id="client_locations" name="client_locations" type="text" value="{{ cfg.client_locations }}" placeholder="Enter countries or locations..." />
         </div>
 
         <div class="field">
@@ -1068,12 +1588,15 @@ FEED_TEMPLATE = """
         <a class="tab-link {% if active_tab == 'low_prospect' %}active{% endif %}" href="{{ url_for('index', tab='low_prospect') }}">
           Low Prospect — Don't Miss ({{ low_count }})
         </a>
+        <a class="tab-link {% if active_tab == 'hired' %}active{% endif %}" href="{{ url_for('index', tab='hired') }}">
+          Hired ({{ hired_count }})
+        </a>
       </div>
 
       <div class="panel top-bar">
         <div>
           <strong>{{ jobs|length }}</strong> shown in tab
-          <span style="color:#94a3b8; font-size:13px;">
+          <span style="color:var(--brand-slate); font-size:13px;">
             ({{ all_filtered_count }} filtered from {{ current_batch_count }} in current paste | {{ accepted_count }} accepted in Excel)
           </span>
         </div>
@@ -1089,8 +1612,8 @@ FEED_TEMPLATE = """
           <select id="sort_by" name="sort_by" onchange="this.form.submit()">
             <option value="posted_newest" {% if cfg.sort_by == 'posted_newest' %}selected{% endif %}>Posted Time: Newest First</option>
             <option value="posted_oldest" {% if cfg.sort_by == 'posted_oldest' %}selected{% endif %}>Posted Time: Oldest First</option>
-            <option value="proposals_low" {% if cfg.sort_by == 'proposals_low' %}selected{% endif %}>Proposals: Low to High</option>
-            <option value="proposals_high" {% if cfg.sort_by == 'proposals_high' %}selected{% endif %}>Proposals: High to Low</option>
+            <option value="proposals_low" {% if cfg.sort_by == 'proposals_low' %}selected{% endif %}>Proposals: Low to High (&lt;5 to 50+)</option>
+            <option value="proposals_high" {% if cfg.sort_by == 'proposals_high' %}selected{% endif %}>Proposals: High to Low (50+ to &lt;5)</option>
           </select>
         </form>
       </div>
@@ -1105,12 +1628,19 @@ FEED_TEMPLATE = """
                   Fit Score: {{ job.get('prospect_score') }}/100 ({{ 'High Prospect' if job.get('prospect_tier') == 'high_prospect' else 'Low Prospect' }})
                 </span>
                 {% if job.get('prospect_reason') %}
-                  <span style="font-size:12px; color:#94a3b8; margin-left:6px;">{{ job.get('prospect_reason') }}</span>
+                  <span style="font-size:12px; color:var(--brand-slate); margin-left:6px;">{{ job.get('prospect_reason') }}</span>
                 {% endif %}
+              {% endif %}
+              {% if job.get('has_hires') %}
+                <span class="hired-pill">{{ job.get('hires_info') or 'Hired' }}</span>
               {% endif %}
             </div>
 
             <div class="card-actions">
+              <a class="btn-link" href="{{ job.get('job_url') or 'https://www.upwork.com/nx/search/jobs/' }}" target="_blank" rel="noopener noreferrer">
+                Link
+              </a>
+
               <form method="post" action="{{ url_for('toggle_accept_job_route') }}" style="margin:0;">
                 <input type="hidden" name="job_id" value="{{ job.id }}" />
                 <input type="hidden" name="tab" value="{{ active_tab }}" />
@@ -1127,31 +1657,68 @@ FEED_TEMPLATE = """
             </div>
           </div>
 
-          <div class="meta">
-            <span><strong>Posted:</strong> {{ job.get('posted_label') or (job._posted_mins ~ ' mins ago') }}</span>
-            {% if job.get('budget') is not none %}
-              <span><strong>Fixed Budget:</strong> ${{ job.budget }}</span>
-            {% endif %}
-            {% if job.get('hourly_rate') is not none %}
-              <span><strong>Hourly:</strong> ${{ job.hourly_rate }}/hr</span>
-            {% endif %}
-            <span><strong>Client Spend:</strong> ${{ "{:,.0f}".format(job._spend_num) }}</span>
-            <span><strong>Proposals:</strong> {{ job.get('proposals', 0) }}</span>
-            <span><strong>Location:</strong> {{ job.get('location', 'Unknown') }}</span>
-            <span><strong>Connects:</strong> {{ job.get('connects') if job.get('connects') is not none else 'N/A' }}</span>
+          <div class="details-grid">
+            <div class="detail-item">
+              <strong>Client Country</strong>
+              <span>{{ job.get('client_country') or 'Not specified' }}</span>
+            </div>
+            <div class="detail-item">
+              <strong>Client Spendings</strong>
+              <span>${{ "{:,.0f}".format(job._spend_num) }}</span>
+            </div>
+            <div class="detail-item">
+              <strong>Budget Type &amp; Rate</strong>
+              <span>
+                {% if job.get('job_type') == 'hourly' or job.get('hourly_rate') is not none %}
+                  Hourly — Expected Rate: {{ ('$' ~ job.get('hourly_rate') ~ '/hr') if job.get('hourly_rate') is not none else 'Not stated' }}
+                {% else %}
+                  Fixed Budget — {{ ('$' ~ job.get('budget')) if job.get('budget') is not none else 'Not stated' }}
+                {% endif %}
+              </span>
+            </div>
+            <div class="detail-item">
+              <strong>Project Type</strong>
+              <span>{{ job.get('project_type') or 'General Project' }}</span>
+            </div>
+            <div class="detail-item">
+              <strong>Experience Level</strong>
+              <span>{{ job.get('experience_level') or 'Not specified' }}</span>
+            </div>
+            <div class="detail-item">
+              <strong>Posted / Proposals / Connects</strong>
+              <span>{{ job.get('posted_label') }} | {{ job.get('proposals', 0) }} | {{ job.get('connects') if job.get('connects') is not none else 'N/A' }}</span>
+            </div>
           </div>
 
-          {% if job.get('description') %}
-            <div class="desc">{{ job.description }}</div>
-          {% endif %}
-
-          {% if job.get('skills') %}
-            <div>
-              {% for skill in job.skills %}
-                <span class="tag">{{ skill }}</span>
-              {% endfor %}
+          <div class="summary-box">
+            <div class="summary-header">
+              <span class="summary-title">Summary</span>
+              <form method="post" action="{{ url_for('summarize_job_route') }}" style="margin:0;">
+                <input type="hidden" name="job_id" value="{{ job.id }}" />
+                <input type="hidden" name="tab" value="{{ active_tab }}" />
+                <button class="btn-mini" type="submit">Client Summary</button>
+              </form>
             </div>
-          {% endif %}
+            <div>{{ job.get('summary') or job.get('description') }}</div>
+
+            {% if (summarized_job_id == job.id and expectation_summary) or job.get('client_expectation_summary') %}
+              <div class="expectation-box">{{ expectation_summary if summarized_job_id == job.id and expectation_summary else job.get('client_expectation_summary') }}</div>
+            {% endif %}
+          </div>
+
+          <div>
+            <strong style="font-size:12px; color:var(--brand-slate); text-transform:uppercase;">Skills &amp; Full Scope:</strong>
+            {% if job.get('skills') %}
+              <div style="margin-bottom:6px;">
+                {% for skill in job.skills %}
+                  <span class="tag">{{ skill }}</span>
+                {% endfor %}
+              </div>
+            {% endif %}
+            {% if job.get('description') %}
+              <div class="desc">{{ job.description }}</div>
+            {% endif %}
+          </div>
 
           {% if (generated_job_id == job.id and proposal_text) or job.get('proposal_draft') %}
             <div class="proposal-box">{{ proposal_text if generated_job_id == job.id and proposal_text else job.get('proposal_draft') }}</div>
@@ -1174,26 +1741,73 @@ DASHBOARD_TEMPLATE = """
   <meta charset="UTF-8" />
   <title>Team Pipeline Dashboard</title>
   <style>
-    body { font-family: Arial, sans-serif; margin: 24px; background: #0b1120; color: #e2e8f0; }
+    :root {
+      --brand-mint: #D8E7E8;
+      --brand-navy: #16176B;
+      --brand-void: #080725;
+      --brand-blue: #0545D4;
+      --brand-slate: #689FB1;
+      --brand-terracotta: #9E6754;
+    }
+    body {
+      font-family: "Segoe UI", Arial, sans-serif;
+      margin: 24px;
+      background: var(--brand-void);
+      color: var(--brand-mint);
+      line-height: 1.5;
+    }
     .container { max-width: 1200px; margin: 0 auto; }
-    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 12px; }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 24px;
+      flex-wrap: wrap;
+      gap: 12px;
+      background: var(--brand-navy);
+      border: 1px solid var(--brand-slate);
+      border-radius: 12px;
+      padding: 16px 20px;
+    }
     .nav-actions { display: flex; gap: 10px; flex-wrap: wrap; }
     .btn-nav {
-      background: #2563eb; color: #fff; border: none; padding: 9px 15px;
-      border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 13px;
+      background: var(--brand-blue);
+      color: var(--brand-mint);
+      border: 1px solid var(--brand-slate);
+      padding: 9px 15px;
+      border-radius: 8px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 13px;
     }
     .btn-secondary {
-      background: #1e293b; color: #f8fafc; border: 1px solid #334155; padding: 9px 15px;
-      border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 13px;
+      background: var(--brand-void);
+      color: var(--brand-mint);
+      border: 1px solid var(--brand-slate);
+      padding: 9px 15px;
+      border-radius: 8px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 13px;
     }
     .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-bottom: 24px; }
-    .stat-card { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 20px; }
-    .stat-label { font-size: 13px; color: #94a3b8; margin-bottom: 8px; }
-    .stat-value { font-size: 32px; font-weight: 700; color: #f8fafc; }
-    .panel { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 18px; }
+    .stat-card {
+      background: var(--brand-navy);
+      border: 1px solid var(--brand-slate);
+      border-radius: 12px;
+      padding: 20px;
+    }
+    .stat-label { font-size: 13px; color: var(--brand-slate); margin-bottom: 8px; }
+    .stat-value { font-size: 32px; font-weight: 700; color: var(--brand-mint); }
+    .panel {
+      background: var(--brand-navy);
+      border: 1px solid var(--brand-slate);
+      border-radius: 12px;
+      padding: 18px;
+    }
     table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
-    th, td { text-align: left; padding: 10px; border-bottom: 1px solid #1f2937; }
-    th { color: #94a3b8; }
+    th, td { text-align: left; padding: 10px; border-bottom: 1px solid var(--brand-slate); }
+    th { color: var(--brand-slate); }
   </style>
 </head>
 <body>
@@ -1228,7 +1842,7 @@ DASHBOARD_TEMPLATE = """
           <thead>
             <tr>
               <th>Title</th>
-              <th>Location</th>
+              <th>Client Country</th>
               <th>Type / Rate or Budget</th>
               <th>Client Spend</th>
               <th>Fit Score</th>
@@ -1238,7 +1852,7 @@ DASHBOARD_TEMPLATE = """
             {% for j in accepted_jobs %}
               <tr>
                 <td><strong>{{ j.title }}</strong></td>
-                <td>{{ j.location }}</td>
+                <td>{{ j.client_country or j.location }}</td>
                 <td>
                   {% if j.hourly_rate is not none %}
                     Hourly: ${{ j.hourly_rate }}/hr
@@ -1255,7 +1869,7 @@ DASHBOARD_TEMPLATE = """
           </tbody>
         </table>
       {% else %}
-        <p style="color:#94a3b8; margin-bottom:0;">No jobs marked as accepted yet. Click "Accept Job" on any job in the feed.</p>
+        <p style="color:var(--brand-slate); margin-bottom:0;">No jobs marked as accepted yet. Click "Accept Job" on any job in the feed.</p>
       {% endif %}
     </div>
   </div>
@@ -1273,6 +1887,8 @@ def _render_feed(
     ai_msg: str = "",
     generated_job_id: str | None = None,
     proposal_text: str | None = None,
+    summarized_job_id: str | None = None,
+    expectation_summary: str | None = None,
 ):
     if active_tab not in ALLOWED_TABS:
         active_tab = "all"
@@ -1284,11 +1900,14 @@ def _render_feed(
 
     high_jobs = [j for j in filtered_jobs if (j.get("prospect_tier") == "high_prospect") or ((j.get("prospect_score") or 0) >= 60)]
     low_jobs = [j for j in filtered_jobs if j not in high_jobs]
+    hired_jobs = [j for j in filtered_jobs if _parse_bool(j.get("has_hires"))]
 
     if active_tab == "high_prospect":
         displayed_jobs = sorted(high_jobs, key=lambda j: (j.get("prospect_score") or 0), reverse=True)
     elif active_tab == "low_prospect":
         displayed_jobs = sorted(low_jobs, key=lambda j: (j.get("prospect_score") or 0), reverse=False)
+    elif active_tab == "hired":
+        displayed_jobs = hired_jobs
     else:
         displayed_jobs = filtered_jobs
 
@@ -1303,6 +1922,7 @@ def _render_feed(
         all_filtered_count=len(filtered_jobs),
         high_count=len(high_jobs),
         low_count=len(low_jobs),
+        hired_count=len(hired_jobs),
         accepted_count=accepted_count,
         active_tab=active_tab,
         saved_msg=saved_msg,
@@ -1312,6 +1932,8 @@ def _render_feed(
         api_key_set=api_key_set,
         generated_job_id=generated_job_id,
         proposal_text=proposal_text,
+        summarized_job_id=summarized_job_id,
+        expectation_summary=expectation_summary,
     )
 
 
@@ -1408,6 +2030,31 @@ def analyze_prospects_route():
     updated_jobs, ai_msg = score_jobs_with_gemini(all_jobs, target_ids=batch_ids if batch_ids else None)
     save_jobs(updated_jobs)
     return redirect(url_for("index", tab=tab, ai_msg=ai_msg))
+
+
+@app.route("/summarize-job", methods=["POST"])
+def summarize_job_route():
+    target_id = (request.form.get("job_id") or "").strip()
+    tab = (request.form.get("tab") or "all").strip().lower()
+    all_jobs = load_jobs()
+
+    target_job = next((j for j in all_jobs if str(j.get("id")) == target_id), None)
+    expectation_summary = None
+    error_msg = ""
+
+    if target_job is None:
+        error_msg = "Selected job was not found."
+    else:
+        expectation_summary = generate_client_expectation_summary(target_job)
+        target_job["client_expectation_summary"] = expectation_summary
+        save_jobs(all_jobs)
+
+    return _render_feed(
+        active_tab=tab,
+        error_msg=error_msg,
+        summarized_job_id=target_id,
+        expectation_summary=expectation_summary,
+    )
 
 
 @app.route("/generate-proposal", methods=["POST"])
