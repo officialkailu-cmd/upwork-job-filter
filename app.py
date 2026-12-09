@@ -30,7 +30,7 @@ FILTERS_FILE = BASE_DIR / "filters.json"
 EXAMPLES_FILE = BASE_DIR / "proposal_examples.json"
 BATCH_FILE = BASE_DIR / "latest_batch.json"
 
-GEMINI_MODEL_ID = "gemini-2.5-flash-lite"
+GEMINI_MODEL_ID = "gemini-3.5-flash-lite"
 
 EXCEL_HEADERS = [
     "id",
