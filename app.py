@@ -2,9 +2,11 @@ import hashlib
 import json
 import os
 import re
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urljoin
+from urllib.request import Request, urlopen
 
 from flask import Flask, redirect, render_template_string, request, send_file, url_for
 
@@ -44,6 +46,9 @@ EXCEL_HEADERS = [
     "hourly_rate",
     "avg_hourly_rate",
     "client_spend",
+    "client_rating",
+    "payment_verified",
+    "member_since",
     "proposals",
     "location",
     "client_country",
@@ -108,6 +113,184 @@ COUNTRY_CODE_MAP: dict[str, str] = {
 }
 
 
+class _AnchorExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._in_a = False
+        self._href = ""
+        self._buf: list[str] = []
+        self.links: list[tuple[str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "a":
+            attr_map = {k.lower(): (v or "") for k, v in attrs}
+            href = attr_map.get("href", "").strip()
+            if href:
+                self._in_a = True
+                self._href = href
+                self._buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_a:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "a" and self._in_a:
+            text = re.sub(r"\s+", " ", "".join(self._buf)).strip()
+            if self._href and text:
+                self.links.append((text, self._href))
+            self._in_a = False
+            self._href = ""
+            self._buf = []
+
+
+class _VisibleTextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_depth = 0
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in {"script", "style", "noscript"}:
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in {"script", "style", "noscript"} and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif tag.lower() in {"p", "div", "section", "article", "li", "br", "h1", "h2", "h3", "h4"}:
+            self._chunks.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            cleaned = re.sub(r"\s+", " ", data).strip()
+            if cleaned:
+                self._chunks.append(cleaned + " ")
+
+    def text(self) -> str:
+        raw = "".join(self._chunks)
+        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()]
+        return "\n".join(line for line in lines if line)
+
+
+def _extract_html_job_links(bulk_html: str) -> list[tuple[str, str]]:
+    if not bulk_html or not bulk_html.strip():
+        return []
+    parser = _AnchorExtractor()
+    try:
+        parser.feed(bulk_html)
+    except Exception:
+        return []
+
+    results: list[tuple[str, str]] = []
+    for anchor_text, raw_href in parser.links:
+        full_url = urljoin("https://www.upwork.com", raw_href.strip())
+        if "/jobs/" in full_url.lower() or re.search(r"~0[12]\d{14,22}", full_url):
+            clean_url = full_url.split("?")[0].rstrip("/")
+            results.append((anchor_text, clean_url))
+    return results
+
+
+def _match_url_from_html_links(
+    title: str,
+    block: str,
+    html_links: list[tuple[str, str]],
+    used_urls: set[str],
+) -> str | None:
+    if not html_links:
+        return None
+
+    norm_title = re.sub(r"\s+", " ", (title or "").strip().lower())
+    norm_block = re.sub(r"\s+", " ", (block or "").strip().lower())
+
+    for anchor_text, url in html_links:
+        norm_anchor = re.sub(r"\s+", " ", anchor_text.strip().lower())
+        if len(norm_anchor) < 6:
+            continue
+        if norm_title and (norm_anchor == norm_title or norm_anchor in norm_title or norm_title in norm_anchor):
+            used_urls.add(url)
+            return url
+
+    for anchor_text, url in html_links:
+        norm_anchor = re.sub(r"\s+", " ", anchor_text.strip().lower())
+        if len(norm_anchor) >= 8 and norm_anchor in norm_block:
+            used_urls.add(url)
+            return url
+
+    for _, url in html_links:
+        if url not in used_urls:
+            used_urls.add(url)
+            return url
+
+    return None
+
+
+def _is_direct_job_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    return ("upwork.com/jobs/" in u) or bool(re.search(r"~0[12]\d{14,22}", u))
+
+
+def _fetch_job_page_details(job_url: str) -> dict[str, Any]:
+    if not _is_direct_job_url(job_url):
+        return {}
+
+    req = Request(
+        job_url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    try:
+        with urlopen(req, timeout=8) as resp:
+            html_bytes = resp.read(350_000)
+            html_str = html_bytes.decode("utf-8", errors="ignore")
+    except Exception:
+        return {}
+
+    parser = _VisibleTextExtractor()
+    try:
+        parser.feed(html_str)
+    except Exception:
+        return {}
+
+    page_text = parser.text()
+    if not page_text or len(page_text) < 40:
+        return {}
+
+    verified, member_since = _extract_payment_verification(page_text)
+    rating = _extract_client_rating(page_text)
+    spend_match = re.search(
+        r"\$\s*([\d,]+(?:\.\d+)?\s*[km]?\+?)\s*(?:spent|total spent)",
+        page_text,
+        re.IGNORECASE,
+    )
+    spend_val = _parse_spend_usd(spend_match.group(1)) if spend_match else None
+
+    loc_match = re.search(
+        r"(?:Location|Client location|Country)\s*[:\-]?\s*([A-Za-z][A-Za-z ,]{1,40})",
+        page_text,
+        re.IGNORECASE,
+    )
+    location = loc_match.group(1).strip() if loc_match else ""
+
+    lines = [ln.strip() for ln in page_text.splitlines() if len(ln.strip()) > 35]
+    long_desc = " ".join(lines[:4])[:1200] if lines else ""
+
+    return {
+        "page_text": page_text[:4000],
+        "payment_verified": verified,
+        "member_since": member_since,
+        "client_rating": rating,
+        "client_spend": spend_val,
+        "location": location,
+        "description": long_desc,
+    }
+
+
 def _stringify_value(val: Any) -> str:
     if val is None:
         return ""
@@ -146,7 +329,7 @@ def _parse_bool(val: Any) -> bool:
     if isinstance(val, (int, float)):
         return bool(val)
     if isinstance(val, str):
-        return val.strip().lower() in {"true", "yes", "1", "accepted", "hired"}
+        return val.strip().lower() in {"true", "yes", "1", "accepted", "hired", "verified"}
     return False
 
 
@@ -166,9 +349,37 @@ def _parse_spend_usd(val: Any) -> float:
     return amount
 
 
+def _extract_client_rating(block: str) -> str:
+    if not block:
+        return "Not specified"
+    m = re.search(
+        r"([0-5](?:\.\d{1,2})?)\s*(?:out of 5|/\s*5|stars?|rating)",
+        block,
+        re.IGNORECASE,
+    )
+    if m:
+        return f"{m.group(1)} / 5"
+    m2 = re.search(r"\bRating\s*[:\-]?\s*([0-5](?:\.\d{1,2})?)\b", block, re.IGNORECASE)
+    if m2:
+        return f"{m2.group(1)} / 5"
+    return "Not specified"
+
+
+def _extract_payment_verification(block: str) -> tuple[bool, str]:
+    low = (block or "").lower()
+    verified = "payment verified" in low or "verified payment" in low
+    since_match = re.search(
+        r"(?:Member\s+since|Joined|Using\s+Upwork\s+since)\s*[:\-]?\s*([A-Za-z]+\s+\d{4}|\d{4})",
+        block or "",
+        re.IGNORECASE,
+    )
+    member_since = since_match.group(1).strip() if since_match else "Not specified"
+    return verified, member_since
+
+
 def _normalize_country(location: str) -> str:
     cleaned = (location or "").strip()
-    if not cleaned or cleaned.lower() in {"unknown", "n/a", "remote"}:
+    if not cleaned or cleaned.lower() in {"unknown", "n/a", "remote", "not specified"}:
         return "Not specified"
     upper = cleaned.upper()
     if upper in COUNTRY_CODE_MAP:
@@ -233,16 +444,6 @@ def _compute_avg_hourly_rate(job: dict[str, Any]) -> str:
 
 
 def _proposal_sort_rank(val: Any) -> tuple[int, int]:
-    """
-    Orders Upwork proposal ranges cleanly for Low-to-High sorting:
-      1. Less than 5
-      2. 5 to 10
-      3. 10 to 15
-      4. 15 to 20
-      5. 20 to 50
-      6. 50+
-    Returns (tier_rank, secondary_number).
-    """
     raw = str(val or "").strip().lower().replace(",", "")
     if not raw or raw in {"0", "none", "n/a"}:
         return (1, 0)
@@ -306,7 +507,7 @@ def _extract_job_url(block: str, title: str) -> str:
     if url_match:
         return url_match.group(0).rstrip(".,;")
 
-    key_match = re.search(r"(~0[12]\d{16,20})", block)
+    key_match = re.search(r"(~0[12]\d{14,22})", block)
     if key_match:
         return f"https://www.upwork.com/jobs/{key_match.group(1)}"
 
@@ -394,7 +595,7 @@ def _normalize_job_record(raw: dict[str, Any], idx: int = 0) -> dict[str, Any]:
     if job_type not in {"hourly", "fixed"}:
         job_type = "hourly" if hourly_val is not None else "fixed"
 
-    posted_label = str(raw.get("posted_label") or raw.get("posted_ago") or "").strip() or "just now"
+    posted_label = str(raw.get("posted_label") or raw.get("posted_ago") or "").strip() or "Not specified"
     posted_mins = _parse_posted_minutes({**raw, "posted_label": posted_label})
 
     title = str(raw.get("title") or "").strip()
@@ -409,11 +610,19 @@ def _normalize_job_record(raw: dict[str, Any], idx: int = 0) -> dict[str, Any]:
     has_hires = _parse_bool(raw.get("has_hires")) or inferred_hired
     hires_info = str(raw.get("hires_info") or "").strip() or (inferred_label if has_hires else "")
 
-    location = str(raw.get("location") or "Unknown").strip() or "Unknown"
+    location = str(raw.get("location") or "Not specified").strip() or "Not specified"
     client_country = str(raw.get("client_country") or "").strip() or _normalize_country(location)
     experience_level = str(raw.get("experience_level") or "").strip() or _extract_experience_level(combined_text)
     project_type = str(raw.get("project_type") or "").strip() or _extract_project_type(combined_text, job_type)
     summary = str(raw.get("summary") or "").strip() or _build_job_summary(title, description)
+
+    inferred_verified, inferred_since = _extract_payment_verification(combined_text)
+    payment_verified = _parse_bool(raw.get("payment_verified")) or inferred_verified
+    raw_since = str(raw.get("member_since") or "").strip()
+    member_since = raw_since if raw_since else inferred_since
+
+    raw_rating = str(raw.get("client_rating") or "").strip()
+    client_rating = raw_rating if raw_rating else _extract_client_rating(combined_text)
 
     normalized = {
         "id": _make_job_id(raw, idx),
@@ -428,7 +637,10 @@ def _normalize_job_record(raw: dict[str, Any], idx: int = 0) -> dict[str, Any]:
         "hourly_rate": hourly_val,
         "avg_hourly_rate": "",
         "client_spend": _parse_spend_usd(raw.get("client_spend")),
-        "proposals": str(raw.get("proposals") if raw.get("proposals") is not None else "0").strip(),
+        "client_rating": client_rating,
+        "payment_verified": payment_verified,
+        "member_since": member_since,
+        "proposals": str(raw.get("proposals") if raw.get("proposals") is not None else "Not specified").strip(),
         "location": location,
         "client_country": client_country,
         "experience_level": experience_level,
@@ -504,14 +716,17 @@ def save_jobs(jobs: list[dict[str, Any]]) -> None:
             job.get("hourly_rate") if job.get("hourly_rate") is not None else "",
             job.get("avg_hourly_rate", ""),
             job.get("client_spend", 0.0),
-            job.get("proposals", "0"),
-            job.get("location", "Unknown"),
-            job.get("client_country", ""),
-            job.get("experience_level", ""),
-            job.get("project_type", ""),
+            job.get("client_rating", "Not specified"),
+            "TRUE" if job.get("payment_verified") else "FALSE",
+            job.get("member_since", "Not specified"),
+            job.get("proposals", "Not specified"),
+            job.get("location", "Not specified"),
+            job.get("client_country", "Not specified"),
+            job.get("experience_level", "Not specified"),
+            job.get("project_type", "Not specified"),
             job.get("connects") if job.get("connects") is not None else "",
             job.get("posted_minutes_ago", 999999),
-            job.get("posted_label", "just now"),
+            job.get("posted_label", "Not specified"),
             ", ".join(job.get("skills") or []),
             "TRUE" if job.get("accepted") else "FALSE",
             job.get("prospect_score") if job.get("prospect_score") is not None else "",
@@ -667,7 +882,9 @@ def filter_and_sort_jobs(jobs: list[dict[str, Any]], cfg: dict[str, str]) -> lis
         loc_val = norm["location"].strip().lower()
         country_val = norm["client_country"].strip().lower()
         if allowed_locations:
-            if (not loc_val or loc_val in ("n/a", "remote", "unknown")) and (not country_val or country_val == "not specified"):
+            if (not loc_val or loc_val in ("n/a", "remote", "unknown", "not specified")) and (
+                not country_val or country_val == "not specified"
+            ):
                 continue
             if not any(
                 (loc in loc_val or loc_val in loc) or (loc in country_val or country_val in loc)
@@ -751,10 +968,13 @@ def _extract_skills_from_block(block: str) -> list[str]:
     return found
 
 
-def parse_bulk_jobs_text(bulk_text: str) -> list[dict[str, Any]]:
+def parse_bulk_jobs_text(bulk_text: str, bulk_html: str = "") -> list[dict[str, Any]]:
     blocks = _split_pasted_job_blocks(bulk_text or "")
     if not blocks:
         return []
+
+    html_links = _extract_html_job_links(bulk_html)
+    used_html_urls: set[str] = set()
 
     noise_lines = {
         "apply now",
@@ -782,7 +1002,7 @@ def parse_bulk_jobs_text(bulk_text: str) -> list[dict[str, Any]]:
             block,
             re.IGNORECASE,
         )
-        posted_label = posted_match.group(1) if posted_match else "just now"
+        posted_label = posted_match.group(1) if posted_match else "Not specified"
         posted_mins = _parse_posted_minutes({"posted_label": posted_label})
 
         title = ""
@@ -811,7 +1031,8 @@ def parse_bulk_jobs_text(bulk_text: str) -> list[dict[str, Any]]:
             title = lines[0][:160]
 
         description = " ".join(desc_lines) if desc_lines else title
-        job_url = _extract_job_url(block, title)
+        matched_html_url = _match_url_from_html_links(title, block, html_links, used_html_urls)
+        job_url = matched_html_url or _extract_job_url(block, title)
         has_hires, hires_info = _extract_hires_info(block)
 
         hourly_rate = None
@@ -840,17 +1061,20 @@ def parse_bulk_jobs_text(bulk_text: str) -> list[dict[str, Any]]:
         )
         client_spend = _parse_spend_usd(spend_match.group(1)) if spend_match else 0.0
 
+        client_rating = _extract_client_rating(block)
+        payment_verified, member_since = _extract_payment_verification(block)
+
         prop_match = re.search(
             r"Proposals?\s*[:\-]?\s*(Less\s+than\s+5|\d+\s*(?:to|-)\s*\d+|\d+\+?)",
             block,
             re.IGNORECASE,
         )
-        proposals = prop_match.group(1).strip() if prop_match else "0"
+        proposals = prop_match.group(1).strip() if prop_match else "Not specified"
 
         loc_match = re.search(r"(?:Location|Client location|Country)\s*[:\-]?\s*([A-Za-z ,]+)", block, re.IGNORECASE)
         if not loc_match:
             loc_match = re.search(r"spent\s+([A-Z]{2,3}|United States|United Kingdom|India|Canada|Australia)\b", block)
-        location = loc_match.group(1).strip() if loc_match else "Unknown"
+        location = loc_match.group(1).strip() if loc_match else "Not specified"
         client_country = _normalize_country(location)
 
         conn_match = re.search(r"(\d+)\s*connects?", block, re.IGNORECASE)
@@ -873,6 +1097,9 @@ def parse_bulk_jobs_text(bulk_text: str) -> list[dict[str, Any]]:
             "budget": budget,
             "hourly_rate": hourly_rate,
             "client_spend": client_spend,
+            "client_rating": client_rating,
+            "payment_verified": payment_verified,
+            "member_since": member_since,
             "proposals": proposals,
             "location": location,
             "client_country": client_country,
@@ -898,8 +1125,62 @@ def parse_bulk_jobs_text(bulk_text: str) -> list[dict[str, Any]]:
     return unique_batch
 
 
-def replace_active_batch_jobs(bulk_text: str) -> tuple[int, list[str]]:
-    parsed_jobs = parse_bulk_jobs_text(bulk_text)
+def _enrich_job_from_link_if_needed(job: dict[str, Any], force_fetch: bool = False) -> dict[str, Any]:
+    updated = dict(job)
+    job_url = str(updated.get("job_url") or "").strip()
+    if not _is_direct_job_url(job_url):
+        return updated
+
+    needs_fetch = force_fetch or (
+        updated.get("client_rating") == "Not specified"
+        or updated.get("member_since") == "Not specified"
+        or not updated.get("payment_verified")
+        or len(str(updated.get("description") or "")) < 80
+    )
+    if not needs_fetch:
+        return updated
+
+    fetched = _fetch_job_page_details(job_url)
+    if not fetched:
+        return updated
+
+    if fetched.get("payment_verified"):
+        updated["payment_verified"] = True
+
+    fetched_since = str(fetched.get("member_since") or "").strip()
+    if fetched_since and fetched_since != "Not specified":
+        updated["member_since"] = fetched_since
+    elif not str(updated.get("member_since") or "").strip():
+        updated["member_since"] = "Not specified"
+
+    fetched_rating = str(fetched.get("client_rating") or "").strip()
+    if fetched_rating and fetched_rating != "Not specified":
+        updated["client_rating"] = fetched_rating
+    elif not str(updated.get("client_rating") or "").strip():
+        updated["client_rating"] = "Not specified"
+
+    fetched_spend = fetched.get("client_spend")
+    if isinstance(fetched_spend, float) and fetched_spend > 0 and (_parse_float(updated.get("client_spend")) or 0.0) == 0.0:
+        updated["client_spend"] = fetched_spend
+
+    fetched_loc = str(fetched.get("location") or "").strip()
+    if fetched_loc and str(updated.get("location") or "").strip() in {"", "Not specified", "Unknown"}:
+        updated["location"] = fetched_loc
+        updated["client_country"] = _normalize_country(fetched_loc)
+
+    fetched_desc = str(fetched.get("description") or "").strip()
+    if len(fetched_desc) > len(str(updated.get("description") or "")):
+        updated["description"] = fetched_desc
+        updated["summary"] = _build_job_summary(str(updated.get("title") or ""), fetched_desc)
+
+    if fetched.get("page_text"):
+        updated["_fetched_page_text"] = fetched["page_text"]
+
+    return updated
+
+
+def replace_active_batch_jobs(bulk_text: str, bulk_html: str = "") -> tuple[int, list[str]]:
+    parsed_jobs = parse_bulk_jobs_text(bulk_text, bulk_html=bulk_html)
     if not parsed_jobs:
         save_batch_ids([])
         return (0, [])
@@ -910,12 +1191,27 @@ def replace_active_batch_jobs(bulk_text: str) -> tuple[int, list[str]]:
 
     for idx, job in enumerate(parsed_jobs):
         norm = _normalize_job_record(job, idx)
+        norm = _enrich_job_from_link_if_needed(norm, force_fetch=False)
         jid = str(norm["id"])
         batch_ids.append(jid)
         if jid not in existing_by_id:
             existing_by_id[jid] = norm
         else:
-            for field in ("job_url", "has_hires", "hires_info", "client_country", "experience_level", "project_type", "summary"):
+            for field in (
+                "job_url",
+                "has_hires",
+                "hires_info",
+                "client_country",
+                "location",
+                "experience_level",
+                "project_type",
+                "summary",
+                "description",
+                "client_rating",
+                "payment_verified",
+                "member_since",
+                "client_spend",
+            ):
                 existing_by_id[jid][field] = norm[field]
 
     save_jobs(list(existing_by_id.values()))
@@ -1007,10 +1303,10 @@ def score_jobs_with_gemini(
                     "budget": j.get("budget"),
                     "hourly_rate": j.get("hourly_rate"),
                     "client_spend": j.get("client_spend"),
-                    "proposals": j.get("proposals", "0"),
-                    "client_country": j.get("client_country", ""),
+                    "proposals": j.get("proposals", "Not specified"),
+                    "client_country": j.get("client_country", "Not specified"),
                     "connects": j.get("connects"),
-                    "posted_label": j.get("posted_label", ""),
+                    "posted_label": j.get("posted_label", "Not specified"),
                     "description": str(j.get("description", ""))[:260],
                 }
                 for j in candidates[:60]
@@ -1090,39 +1386,33 @@ def score_jobs_with_gemini(
 
 
 def _fallback_client_expectation_summary(job: dict[str, Any]) -> str:
-    avg_rate = _compute_avg_hourly_rate(job)
-    summary_text = job.get("summary") or job.get("description") or job.get("title") or ""
-    short_exp = summary_text[:220].strip()
-    return (
-        f"Client Expectations: {short_exp}\n"
-        f"Average Hourly Rate: {avg_rate}"
-    )
+    raw_desc = re.sub(r"\s+", " ", str(job.get("description") or job.get("summary") or job.get("title") or "").strip())
+    parts = [p.strip() for p in re.split(r"[.;]+", raw_desc) if len(p.strip()) > 8][:3]
+    if not parts and raw_desc:
+        parts = [raw_desc[:140].strip()]
+    return "\n".join(f"• {p}" for p in parts)
 
 
 def generate_client_expectation_summary(job: dict[str, Any]) -> str:
-    avg_rate = _compute_avg_hourly_rate(job)
+    enriched = _enrich_job_from_link_if_needed(job, force_fetch=True)
+    source_text = str(enriched.get("_fetched_page_text") or enriched.get("description") or enriched.get("summary") or "").strip()
+
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if not api_key or genai is None or types is None:
-        return _fallback_client_expectation_summary(job)
+        return _fallback_client_expectation_summary(enriched)
 
-    job_details = (
-        f"Title: {job.get('title', 'N/A')}\n"
-        f"Client Country: {job.get('client_country', 'N/A')}\n"
-        f"Job Type: {job.get('job_type', 'N/A')}\n"
-        f"Hourly Rate: {job.get('hourly_rate', 'N/A')}\n"
-        f"Fixed Budget: {job.get('budget', 'N/A')}\n"
-        f"Computed Average Hourly Rate: {avg_rate}\n"
-        f"Experience Level: {job.get('experience_level', 'N/A')}\n"
-        f"Project Type: {job.get('project_type', 'N/A')}\n"
-        f"Description: {job.get('description', '')}"
+    job_text = (
+        f"Title: {enriched.get('title', 'Not specified')}\n"
+        f"Job Link: {enriched.get('job_url', 'Not specified')}\n"
+        f"Job Details:\n{source_text}"
     )
 
     prompt = (
-        "Provide a concise 2-line summary of what the client is expecting and state the average hourly rate.\n"
-        "Format strictly as:\n"
-        "Client Expectations: <concise summary of deliverables, tone, timeline, and quality expectations>\n"
-        f"Average Hourly Rate: {avg_rate}\n\n"
-        f"Job Details:\n{job_details}"
+        "Read the job summary/posting and write a short summary in bullet points of what the client is expecting.\n"
+        "Do NOT repeat client spendings, client location/country, budget/rate amounts, average hourly rate, or experience level.\n"
+        "Only include facts present in the job posting; if something is not specified in the link/posting, treat it as Not specified and do not invent it.\n"
+        "Focus strictly on work deliverables, expectations, and requirements in short bullet points starting with '• '.\n\n"
+        f"{job_text}"
     )
 
     try:
@@ -1131,19 +1421,22 @@ def generate_client_expectation_summary(job: dict[str, Any]) -> str:
             model=GEMINI_MODEL_ID,
             contents=prompt,
             config=types.GenerateContentConfig(
-                system_instruction="Be concise, clear, and accurate.",
+                system_instruction="Output only concise bullet points starting with '• '. No extra metadata.",
                 temperature=0.3,
             ),
         )
         text = (response.text or "").strip()
         if text:
-            if "average hourly rate:" not in text.lower():
-                text = f"{text}\nAverage Hourly Rate: {avg_rate}"
-            return text
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            formatted = [
+                line if line.startswith(("•", "-", "*")) else f"• {line}"
+                for line in lines
+            ]
+            return "\n".join(formatted)
     except Exception:
         pass
 
-    return _fallback_client_expectation_summary(job)
+    return _fallback_client_expectation_summary(enriched)
 
 
 def _load_proposal_examples() -> str:
@@ -1168,13 +1461,13 @@ def generate_proposal_text(job: dict[str, Any]) -> str:
 
     examples_text = _load_proposal_examples()
     job_details = (
-        f"Title: {job.get('title', 'N/A')}\n"
-        f"Client Country: {job.get('client_country', 'N/A')}\n"
-        f"Fixed Budget: {job.get('budget', 'N/A')}\n"
-        f"Hourly Rate: {job.get('hourly_rate', 'N/A')}\n"
-        f"Average Hourly Rate: {job.get('avg_hourly_rate', 'N/A')}\n"
-        f"Client Spend: {job.get('client_spend', 'N/A')}\n"
-        f"Proposals: {job.get('proposals', 'N/A')}\n"
+        f"Title: {job.get('title', 'Not specified')}\n"
+        f"Client Country: {job.get('client_country', 'Not specified')}\n"
+        f"Fixed Budget: {job.get('budget', 'Not specified')}\n"
+        f"Hourly Rate: {job.get('hourly_rate', 'Not specified')}\n"
+        f"Average Hourly Rate: {job.get('avg_hourly_rate', 'Not specified')}\n"
+        f"Client Spend: {job.get('client_spend', 'Not specified')}\n"
+        f"Proposals: {job.get('proposals', 'Not specified')}\n"
         f"Description: {job.get('description', '')}"
     )
 
@@ -1269,7 +1562,7 @@ FEED_TEMPLATE = """
     .field { margin-bottom: 12px; }
     .field label { display: block; font-size: 12px; font-weight: 600; color: var(--brand-mint); margin-bottom: 4px; }
     .range-row { display: flex; gap: 8px; align-items: center; }
-    input, select, textarea {
+    input, select, textarea, .rich-paste-box {
       width: 100%;
       padding: 8px 10px;
       border: 1px solid var(--brand-slate);
@@ -1280,7 +1573,20 @@ FEED_TEMPLATE = """
       font-size: 13px;
     }
     input::placeholder, textarea::placeholder { color: var(--brand-slate); }
-    textarea { min-height: 110px; resize: vertical; }
+    .rich-paste-box {
+      min-height: 125px;
+      max-height: 220px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      cursor: text;
+    }
+    .rich-paste-box:empty::before {
+      content: attr(data-placeholder);
+      color: var(--brand-slate);
+      pointer-events: none;
+    }
+    .rich-paste-box a { color: #93c5fd; text-decoration: underline; }
     .btn-green {
       background: var(--brand-blue);
       color: var(--brand-mint);
@@ -1401,6 +1707,20 @@ FEED_TEMPLATE = """
     }
     .detail-item strong { color: var(--brand-slate); display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
     .detail-item span { color: var(--brand-mint); font-weight: 600; }
+    .payment-box {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      background: var(--brand-void);
+      border: 1px solid var(--brand-slate);
+      border-radius: 8px;
+      padding: 8px 12px;
+      margin: 8px 0 10px 0;
+      font-size: 12.5px;
+    }
+    .pay-verified { color: #86efac; font-weight: 700; }
+    .pay-unverified { color: var(--brand-terracotta); font-weight: 700; }
     .summary-box {
       background: var(--brand-void);
       border-left: 4px solid var(--brand-slate);
@@ -1417,7 +1737,7 @@ FEED_TEMPLATE = """
       background: var(--brand-navy);
       border: 1px solid var(--brand-slate);
       border-radius: 8px;
-      padding: 10px 12px;
+      padding: 10px 14px;
       white-space: pre-wrap;
       font-size: 13px;
       color: var(--brand-mint);
@@ -1478,7 +1798,7 @@ FEED_TEMPLATE = """
   <div class="header">
     <div>
       <h2 style="margin:0; display:inline-block;">Upwork Filtered Job Feed</h2>
-      <span class="badge">Visual Sculptors Theme + Client Insights + Summary</span>
+      <span class="badge">Link Lookup + Payment Status + Client Rating</span>
     </div>
     <div class="nav-actions">
       <a class="btn-nav" href="{{ url_for('dashboard_page') }}">Dashboard</a>
@@ -1552,11 +1872,21 @@ FEED_TEMPLATE = """
         {% endif %}
       </form>
 
-      <form class="panel" method="post" action="{{ url_for('bulk_paste_route') }}">
+      <form id="bulk_paste_form" class="panel" method="post" action="{{ url_for('bulk_paste_route') }}">
         <h3>2. Bulk Paste Jobs</h3>
         <div class="field">
-          <label for="bulk_text">Paste copied Upwork job listings here</label>
-          <textarea id="bulk_text" name="bulk_text" placeholder="Paste job postings here..."></textarea>
+          <label for="bulk_rich_box">Paste copied Upwork job listings here (hyperlinks preserved automatically)</label>
+          <div
+            id="bulk_rich_box"
+            class="rich-paste-box"
+            contenteditable="true"
+            role="textbox"
+            aria-multiline="true"
+            data-placeholder="Paste copied Upwork job listings here..."
+          ></div>
+          <input type="hidden" id="bulk_text_input" name="bulk_text" />
+          <input type="hidden" id="bulk_html_input" name="bulk_html" />
+          <div id="link_detect_hint" class="hint">Hyperlinks from your Upwork selection will be extracted automatically on paste.</div>
         </div>
         <button class="btn-blue" type="submit" style="width:100%;">Import Bulk Pasted Jobs</button>
         {% if bulk_msg %}
@@ -1657,6 +1987,17 @@ FEED_TEMPLATE = """
             </div>
           </div>
 
+          <div class="payment-box">
+            {% if job.get('payment_verified') %}
+              <span class="pay-verified">Payment Verified</span>
+              <span>• Using Upwork since: <strong>{{ job.get('member_since') or 'Not specified' }}</strong></span>
+            {% else %}
+              <span class="pay-unverified">Payment Not Verified</span>
+              <span>• Using Upwork since: <strong>{{ job.get('member_since') or 'Not specified' }}</strong></span>
+            {% endif %}
+            <span>• Client Rating: <strong>{{ job.get('client_rating') or 'Not specified' }}</strong></span>
+          </div>
+
           <div class="details-grid">
             <div class="detail-item">
               <strong>Client Country</strong>
@@ -1670,15 +2011,15 @@ FEED_TEMPLATE = """
               <strong>Budget Type &amp; Rate</strong>
               <span>
                 {% if job.get('job_type') == 'hourly' or job.get('hourly_rate') is not none %}
-                  Hourly — Expected Rate: {{ ('$' ~ job.get('hourly_rate') ~ '/hr') if job.get('hourly_rate') is not none else 'Not stated' }}
+                  Hourly — Expected Rate: {{ ('$' ~ job.get('hourly_rate') ~ '/hr') if job.get('hourly_rate') is not none else 'Not specified' }}
                 {% else %}
-                  Fixed Budget — {{ ('$' ~ job.get('budget')) if job.get('budget') is not none else 'Not stated' }}
+                  Fixed Budget — {{ ('$' ~ job.get('budget')) if job.get('budget') is not none else 'Not specified' }}
                 {% endif %}
               </span>
             </div>
             <div class="detail-item">
               <strong>Project Type</strong>
-              <span>{{ job.get('project_type') or 'General Project' }}</span>
+              <span>{{ job.get('project_type') or 'Not specified' }}</span>
             </div>
             <div class="detail-item">
               <strong>Experience Level</strong>
@@ -1686,7 +2027,7 @@ FEED_TEMPLATE = """
             </div>
             <div class="detail-item">
               <strong>Posted / Proposals / Connects</strong>
-              <span>{{ job.get('posted_label') }} | {{ job.get('proposals', 0) }} | {{ job.get('connects') if job.get('connects') is not none else 'N/A' }}</span>
+              <span>{{ job.get('posted_label') or 'Not specified' }} | {{ job.get('proposals') or 'Not specified' }} | {{ job.get('connects') if job.get('connects') is not none else 'Not specified' }}</span>
             </div>
           </div>
 
@@ -1729,6 +2070,32 @@ FEED_TEMPLATE = """
       {% endfor %}
     </div>
   </div>
+
+  <script>
+    (function () {
+      const box = document.getElementById("bulk_rich_box");
+      const form = document.getElementById("bulk_paste_form");
+      const textInput = document.getElementById("bulk_text_input");
+      const htmlInput = document.getElementById("bulk_html_input");
+      const hint = document.getElementById("link_detect_hint");
+
+      function updateLinkHint() {
+        const anchors = box.querySelectorAll('a[href*="/jobs/"]');
+        if (anchors.length > 0) {
+          hint.textContent = "Detected " + anchors.length + " direct job hyperlink(s) in pasted content.";
+        }
+      }
+
+      box.addEventListener("paste", function () {
+        setTimeout(updateLinkHint, 30);
+      });
+
+      form.addEventListener("submit", function () {
+        textInput.value = box.innerText || "";
+        htmlInput.value = box.innerHTML || "";
+      });
+    })();
+  </script>
 </body>
 </html>
 """
@@ -1859,11 +2226,11 @@ DASHBOARD_TEMPLATE = """
                   {% elif j.budget is not none %}
                     Fixed: ${{ j.budget }}
                   {% else %}
-                    N/A
+                    Not specified
                   {% endif %}
                 </td>
                 <td>${{ "{:,.0f}".format(j.client_spend or 0) }}</td>
-                <td>{{ j.prospect_score if j.prospect_score is not none else 'N/A' }}</td>
+                <td>{{ j.prospect_score if j.prospect_score is not none else 'Not specified' }}</td>
               </tr>
             {% endfor %}
           </tbody>
@@ -1999,7 +2366,8 @@ def save_filters_route():
 @app.route("/bulk-paste", methods=["POST"])
 def bulk_paste_route():
     bulk_text = request.form.get("bulk_text", "")
-    batch_cnt, batch_ids = replace_active_batch_jobs(bulk_text)
+    bulk_html = request.form.get("bulk_html", "")
+    batch_cnt, batch_ids = replace_active_batch_jobs(bulk_text, bulk_html=bulk_html)
     if batch_ids:
         all_jobs = load_jobs()
         score_jobs_with_gemini(all_jobs, target_ids=set(batch_ids))
@@ -2038,15 +2406,18 @@ def summarize_job_route():
     tab = (request.form.get("tab") or "all").strip().lower()
     all_jobs = load_jobs()
 
-    target_job = next((j for j in all_jobs if str(j.get("id")) == target_id), None)
+    target_idx = next((i for i, j in enumerate(all_jobs) if str(j.get("id")) == target_id), None)
     expectation_summary = None
     error_msg = ""
 
-    if target_job is None:
+    if target_idx is None:
         error_msg = "Selected job was not found."
     else:
-        expectation_summary = generate_client_expectation_summary(target_job)
-        target_job["client_expectation_summary"] = expectation_summary
+        enriched_job = _enrich_job_from_link_if_needed(all_jobs[target_idx], force_fetch=True)
+        expectation_summary = generate_client_expectation_summary(enriched_job)
+        enriched_job.pop("_fetched_page_text", None)
+        enriched_job["client_expectation_summary"] = expectation_summary
+        all_jobs[target_idx] = enriched_job
         save_jobs(all_jobs)
 
     return _render_feed(
