@@ -1413,81 +1413,183 @@ FEED_TEMPLATE = """
   <title>Upwork Team Job Filter &amp; Gemini Proposal Studio</title>
   <style>
     :root {
-      --brand-mint: #D8E7E8;
-      --brand-navy: #16176B;
-      --brand-void: #080725;
-      --brand-blue: #0545D4;
-      --brand-slate: #689FB1;
-      --brand-terracotta: #9E6754;
+      --bg-page: #FFFFFF;
+      --bg-surface: #F8FAFC;
+      --bg-muted: #F1F5F9;
+      --border-subtle: #E2E8F0;
+      --border-strong: #CBD5E1;
+      --text-primary: #0F172A;
+      --text-secondary: #475569;
+      --text-muted: #64748B;
+      --btn-dark: #0F172A;
+      --btn-dark-hover: #1E293B;
+      --accent-sage-bg: #ECFDF5;
+      --accent-sage-text: #065F46;
+      --accent-sage-border: #A7F3D0;
+      --accent-amber-bg: #FFFBEB;
+      --accent-amber-text: #92400E;
+      --accent-amber-border: #FDE68A;
+      --accent-rose-bg: #FEF2F2;
+      --accent-rose-text: #991B1B;
+      --accent-rose-border: #FECACA;
+      --accent-blue-bg: #EFF6FF;
+      --accent-blue-text: #1E40AF;
+      --accent-blue-border: #BFDBFE;
     }
+    * { box-sizing: border-box; }
     body {
-      font-family: "Segoe UI", Arial, sans-serif;
-      margin: 24px;
-      background: var(--brand-void);
-      color: var(--brand-mint);
+      font-family: "Segoe UI", Inter, Arial, sans-serif;
+      margin: 0;
+      padding: 28px 20px 48px;
+      background: var(--bg-page);
+      color: var(--text-primary);
       line-height: 1.5;
     }
-    .header {
+    .page-shell {
       max-width: 1380px;
-      margin: 0 auto 20px auto;
+      margin: 0 auto;
+    }
+    .header {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      padding: 18px 24px;
+      margin-bottom: 24px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .header-title-row {
+      display: flex;
+      align-items: center;
       gap: 12px;
       flex-wrap: wrap;
-      background: var(--brand-navy);
-      border: 1px solid var(--brand-slate);
-      border-radius: 12px;
-      padding: 16px 20px;
+    }
+    .header h2 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: var(--text-primary);
+    }
+    .header-subtitle {
+      margin: 3px 0 0;
+      font-size: 13px;
+      color: var(--text-muted);
     }
     .badge {
-      background: var(--brand-slate);
-      color: var(--brand-void);
-      font-size: 12px;
+      background: var(--bg-muted);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-subtle);
+      font-size: 11.5px;
       padding: 4px 10px;
       border-radius: 999px;
-      margin-left: 10px;
-      font-weight: 700;
+      font-weight: 600;
     }
-    .nav-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .nav-actions {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
     .btn-nav {
-      background: var(--brand-void);
-      color: var(--brand-mint);
-      border: 1px solid var(--brand-slate);
+      background: var(--bg-page);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
       padding: 8px 14px;
       border-radius: 8px;
       text-decoration: none;
       font-weight: 600;
       font-size: 13px;
       cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
     }
-    .btn-nav:hover { background: var(--brand-blue); color: var(--brand-mint); border-color: var(--brand-mint); }
-    .layout { display: grid; grid-template-columns: 330px 1fr; gap: 24px; max-width: 1380px; margin: 0 auto; align-items: start; }
+    .btn-nav:hover {
+      background: var(--bg-muted);
+      border-color: var(--text-secondary);
+    }
+    .btn-nav-dark {
+      background: var(--btn-dark);
+      color: #FFFFFF;
+      border: 1px solid var(--btn-dark);
+      padding: 8px 14px;
+      border-radius: 8px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    .btn-nav-dark:hover {
+      background: var(--btn-dark-hover);
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: 336px minmax(0, 1fr);
+      gap: 24px;
+      align-items: start;
+    }
     .panel {
-      background: var(--brand-navy);
-      border: 1px solid var(--brand-slate);
-      border-radius: 12px;
-      padding: 18px;
-      margin-bottom: 16px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      padding: 20px;
+      margin-bottom: 18px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
     }
-    h3, h4 { margin-top: 0; color: var(--brand-mint); }
-    h4 { font-size: 17px; margin-bottom: 6px; }
-    .field { margin-bottom: 12px; }
-    .field label { display: block; font-size: 12px; font-weight: 600; color: var(--brand-mint); margin-bottom: 4px; }
-    .range-row { display: flex; gap: 8px; align-items: center; }
+    h3 {
+      margin: 0 0 14px;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text-primary);
+      letter-spacing: -0.01em;
+    }
+    h4 {
+      margin: 0 0 8px;
+      font-size: 17px;
+      font-weight: 700;
+      color: var(--text-primary);
+      letter-spacing: -0.01em;
+    }
+    .field {
+      margin-bottom: 14px;
+    }
+    .field label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-bottom: 5px;
+    }
+    .range-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      color: var(--text-muted);
+    }
     input, select, textarea, .rich-paste-box {
       width: 100%;
-      padding: 8px 10px;
-      border: 1px solid var(--brand-slate);
-      background: var(--brand-void);
-      color: var(--brand-mint);
+      padding: 8px 11px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-page);
+      color: var(--text-primary);
       border-radius: 8px;
-      box-sizing: border-box;
       font-size: 13px;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
-    input::placeholder, textarea::placeholder { color: var(--brand-slate); }
+    input:focus, select:focus, textarea:focus, .rich-paste-box:focus {
+      outline: none;
+      border-color: var(--btn-dark);
+      box-shadow: 0 0 0 3px rgba(15, 23, 42, 0.08);
+    }
+    input::placeholder, textarea::placeholder {
+      color: var(--text-muted);
+    }
     .rich-paste-box {
-      min-height: 125px;
+      min-height: 128px;
       max-height: 220px;
       overflow-y: auto;
       white-space: pre-wrap;
@@ -1496,540 +1598,673 @@ FEED_TEMPLATE = """
     }
     .rich-paste-box:empty::before {
       content: attr(data-placeholder);
-      color: var(--brand-slate);
+      color: var(--text-muted);
       pointer-events: none;
     }
-    .rich-paste-box a { color: #93c5fd; text-decoration: underline; }
-    .btn-green {
-      background: var(--brand-blue);
-      color: var(--brand-mint);
-      border: 1px solid var(--brand-slate);
+    .rich-paste-box a {
+      color: var(--accent-blue-text);
+      text-decoration: underline;
+    }
+    .btn-dark-full {
+      background: var(--btn-dark);
+      color: #FFFFFF;
+      border: 1px solid var(--btn-dark);
       padding: 10px 14px;
       border-radius: 8px;
       cursor: pointer;
-      font-weight: 700;
+      font-weight: 600;
+      font-size: 13px;
       width: 100%;
+      transition: background 0.15s ease;
     }
-    .btn-green:hover { background: var(--brand-slate); color: var(--brand-void); }
-    .btn-blue {
-      background: var(--brand-blue);
-      color: var(--brand-mint);
-      border: 1px solid var(--brand-slate);
-      padding: 8px 14px;
+    .btn-dark-full:hover {
+      background: var(--btn-dark-hover);
+    }
+    .btn-dark {
+      background: var(--btn-dark);
+      color: #FFFFFF;
+      border: 1px solid var(--btn-dark);
+      padding: 8px 13px;
       border-radius: 8px;
       cursor: pointer;
       font-weight: 600;
-      font-size: 13px;
+      font-size: 12.5px;
+      transition: background 0.15s ease;
     }
-    .btn-blue:hover { background: var(--brand-slate); color: var(--brand-void); }
-    .btn-mini {
-      background: var(--brand-void);
-      color: var(--brand-mint);
-      border: 1px solid var(--brand-slate);
-      padding: 5px 10px;
-      border-radius: 7px;
-      cursor: pointer;
-      font-weight: 600;
-      font-size: 12px;
+    .btn-dark:hover {
+      background: var(--btn-dark-hover);
     }
-    .btn-mini:hover { background: var(--brand-blue); border-color: var(--brand-mint); }
-    .btn-link {
-      background: var(--brand-void);
-      color: var(--brand-mint);
-      border: 1px solid var(--brand-slate);
-      padding: 8px 12px;
+    .btn-outline {
+      background: var(--bg-page);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
+      padding: 7px 12px;
       border-radius: 8px;
       cursor: pointer;
       font-weight: 600;
-      font-size: 13px;
+      font-size: 12.5px;
       text-decoration: none;
       display: inline-flex;
       align-items: center;
+      transition: background 0.15s ease, border-color 0.15s ease;
     }
-    .btn-link:hover { background: var(--brand-slate); color: var(--brand-void); }
-    .btn-accept {
-      background: var(--brand-slate);
-      color: var(--brand-void);
-      border: none;
-      padding: 8px 12px;
-      border-radius: 8px;
-      cursor: pointer;
-      font-weight: 700;
-      font-size: 13px;
+    .btn-outline:hover {
+      background: var(--bg-muted);
+      border-color: var(--text-secondary);
     }
-    .btn-accepted {
-      background: var(--brand-blue);
-      color: var(--brand-mint);
-      border: 1px solid var(--brand-mint);
-      padding: 8px 12px;
-      border-radius: 8px;
-      cursor: pointer;
-      font-weight: 700;
-      font-size: 13px;
-    }
-    .btn-disregard {
-      background: var(--brand-void);
-      color: var(--brand-mint);
-      border: 1px solid var(--brand-terracotta);
-      padding: 8px 12px;
-      border-radius: 8px;
-      cursor: pointer;
-      font-weight: 700;
-      font-size: 13px;
-    }
-    .btn-disregard:hover { background: var(--brand-terracotta); color: var(--brand-mint); }
-    .btn-disregarded {
-      background: var(--brand-terracotta);
-      color: var(--brand-mint);
-      border: 1px solid var(--brand-mint);
-      padding: 8px 12px;
-      border-radius: 8px;
-      cursor: pointer;
-      font-weight: 700;
-      font-size: 13px;
-    }
-    .btn-clear {
-      background: var(--brand-void);
-      color: var(--brand-mint);
-      border: 1px solid var(--brand-terracotta);
+    .btn-accept-active {
+      background: var(--accent-sage-bg);
+      color: var(--accent-sage-text);
+      border: 1px solid var(--accent-sage-border);
       padding: 8px 12px;
       border-radius: 8px;
       cursor: pointer;
       font-weight: 600;
+      font-size: 12.5px;
+    }
+    .btn-disregard-active {
+      background: var(--accent-rose-bg);
+      color: var(--accent-rose-text);
+      border: 1px solid var(--accent-rose-border);
+      padding: 8px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 12.5px;
+    }
+    .btn-clear {
+      background: var(--bg-page);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-subtle);
+      padding: 8px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 12.5px;
       width: 100%;
       margin-top: 8px;
+      transition: background 0.15s ease, color 0.15s ease;
     }
-    .btn-clear:hover { background: var(--brand-terracotta); color: var(--brand-mint); }
-    .top-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
-    .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+    .btn-clear:hover {
+      background: var(--bg-muted);
+      color: var(--text-primary);
+    }
+    .top-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding: 14px 18px;
+    }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
     .tab-link {
       padding: 8px 14px;
       border-radius: 8px;
       text-decoration: none;
       font-size: 13px;
       font-weight: 600;
-      background: var(--brand-navy);
-      color: var(--brand-mint);
-      border: 1px solid var(--brand-slate);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-subtle);
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+    .tab-link:hover {
+      background: var(--bg-muted);
+      color: var(--text-primary);
     }
     .tab-link.active {
-      background: var(--brand-blue);
-      color: var(--brand-mint);
-      border-color: var(--brand-mint);
+      background: var(--btn-dark);
+      color: #FFFFFF;
+      border-color: var(--btn-dark);
     }
-    .sort-box { display: flex; align-items: center; gap: 8px; }
-    .sort-box select { width: auto; min-width: 220px; }
+    .sort-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .sort-box label {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+    .sort-box select {
+      width: auto;
+      min-width: 225px;
+    }
     .job-card {
-      background: var(--brand-navy);
-      border: 1px solid var(--brand-slate);
-      border-radius: 12px;
-      padding: 18px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      padding: 20px 22px;
       margin-bottom: 16px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
     }
-    .job-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; flex-wrap: wrap; }
-    .card-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .details-grid {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(180px, 1fr));
-      gap: 10px 16px;
-      background: var(--brand-void);
-      border: 1px solid var(--brand-slate);
-      border-radius: 10px;
-      padding: 12px 14px;
-      margin: 12px 0;
-      font-size: 13px;
+    .job-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 14px;
+      flex-wrap: wrap;
     }
-    .detail-item strong { color: var(--brand-slate); display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
-    .detail-item span { color: var(--brand-mint); font-weight: 600; }
-    .payment-box {
-      display: inline-flex;
+    .pill-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .card-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .payment-strip {
+      display: flex;
       flex-wrap: wrap;
       align-items: center;
       gap: 10px;
-      background: var(--brand-void);
-      border: 1px solid var(--brand-slate);
+      background: var(--bg-page);
+      border: 1px solid var(--border-subtle);
       border-radius: 8px;
       padding: 8px 12px;
-      margin: 8px 0 10px 0;
+      margin: 12px 0;
       font-size: 12.5px;
+      color: var(--text-secondary);
     }
-    .pay-verified { color: #86efac; font-weight: 700; }
-    .pay-unverified { color: var(--brand-terracotta); font-weight: 700; }
+    .pay-verified {
+      color: var(--accent-sage-text);
+      background: var(--accent-sage-bg);
+      border: 1px solid var(--accent-sage-border);
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 11.5px;
+    }
+    .pay-unverified {
+      color: var(--accent-rose-text);
+      background: var(--accent-rose-bg);
+      border: 1px solid var(--accent-rose-border);
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 11.5px;
+    }
+    .details-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(170px, 1fr));
+      gap: 12px 16px;
+      background: var(--bg-page);
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 14px;
+      margin: 12px 0;
+      font-size: 13px;
+    }
+    .detail-item strong {
+      color: var(--text-muted);
+      display: block;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin-bottom: 2px;
+    }
+    .detail-item span {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
     .summary-box {
-      background: var(--brand-void);
-      border-left: 4px solid var(--brand-slate);
-      border-radius: 8px;
-      padding: 11px 14px;
+      background: var(--bg-page);
+      border: 1px solid var(--border-subtle);
+      border-left: 3px solid var(--text-secondary);
+      border-radius: 10px;
+      padding: 12px 14px;
       margin: 12px 0;
       font-size: 13.5px;
-      line-height: 1.55;
+      color: var(--text-primary);
     }
-    .summary-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
-    .summary-title { font-weight: 700; color: var(--brand-slate); font-size: 12px; text-transform: uppercase; letter-spacing: 0.4px; }
+    .summary-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+      flex-wrap: wrap;
+    }
+    .summary-title {
+      font-weight: 700;
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
     .expectation-box {
       margin-top: 10px;
-      background: var(--brand-navy);
-      border: 1px solid var(--brand-slate);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
       border-radius: 8px;
-      padding: 10px 14px;
+      padding: 10px 12px;
       white-space: pre-wrap;
       font-size: 13px;
-      color: var(--brand-mint);
+      color: var(--text-primary);
     }
-    .desc { font-size: 13.5px; color: var(--brand-mint); line-height: 1.6; margin: 10px 0; }
+    .scope-section {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border-subtle);
+    }
+    .scope-label {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--text-secondary);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      display: block;
+      margin-bottom: 6px;
+    }
+    .desc {
+      font-size: 13.5px;
+      color: var(--text-secondary);
+      line-height: 1.6;
+      margin: 8px 0 0;
+    }
     .tag {
       display: inline-block;
-      background: var(--brand-void);
-      color: var(--brand-mint);
-      border: 1px solid var(--brand-slate);
-      font-size: 12px;
+      background: var(--bg-page);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-subtle);
+      font-size: 11.5px;
+      font-weight: 500;
       padding: 3px 9px;
       border-radius: 999px;
       margin-right: 6px;
       margin-top: 4px;
     }
-    .fit-pill { display: inline-block; font-size: 12px; padding: 3px 9px; border-radius: 999px; font-weight: 700; }
-    .fit-high { background: var(--brand-blue); color: var(--brand-mint); border: 1px solid var(--brand-slate); }
-    .fit-low { background: var(--brand-terracotta); color: var(--brand-mint); }
-    .hired-pill {
+    .fit-pill {
       display: inline-block;
-      font-size: 12px;
+      font-size: 11.5px;
       padding: 3px 9px;
       border-radius: 999px;
-      font-weight: 700;
-      background: var(--brand-slate);
-      color: var(--brand-void);
-      margin-left: 6px;
+      font-weight: 600;
+    }
+    .fit-high {
+      background: var(--accent-blue-bg);
+      color: var(--accent-blue-text);
+      border: 1px solid var(--accent-blue-border);
+    }
+    .fit-low {
+      background: var(--accent-amber-bg);
+      color: var(--accent-amber-text);
+      border: 1px solid var(--accent-amber-border);
+    }
+    .hired-pill {
+      display: inline-block;
+      font-size: 11.5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-weight: 600;
+      background: var(--accent-sage-bg);
+      color: var(--accent-sage-text);
+      border: 1px solid var(--accent-sage-border);
     }
     .disregarded-pill {
       display: inline-block;
-      font-size: 12px;
+      font-size: 11.5px;
       padding: 3px 9px;
       border-radius: 999px;
-      font-weight: 700;
-      background: var(--brand-terracotta);
-      color: var(--brand-mint);
-      margin-left: 6px;
+      font-weight: 600;
+      background: var(--accent-rose-bg);
+      color: var(--accent-rose-text);
+      border: 1px solid var(--accent-rose-border);
     }
-    .status { font-size: 12px; color: var(--brand-mint); margin-top: 8px; }
-    .err {
+    .status {
       font-size: 12px;
-      color: var(--brand-mint);
-      background: var(--brand-terracotta);
-      border: 1px solid var(--brand-mint);
-      padding: 10px;
+      color: var(--accent-sage-text);
+      background: var(--accent-sage-bg);
+      border: 1px solid var(--accent-sage-border);
+      padding: 8px 12px;
+      border-radius: 8px;
+      margin-top: 10px;
+      font-weight: 500;
+    }
+    .err {
+      font-size: 12.5px;
+      color: var(--accent-rose-text);
+      background: var(--accent-rose-bg);
+      border: 1px solid var(--accent-rose-border);
+      padding: 10px 14px;
       border-radius: 8px;
       margin-bottom: 12px;
+      font-weight: 500;
     }
     .proposal-box {
       margin-top: 12px;
-      background: var(--brand-void);
-      border: 1px solid var(--brand-slate);
-      border-radius: 8px;
-      padding: 12px;
+      background: var(--bg-page);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 14px;
       white-space: pre-wrap;
       font-size: 13px;
-      color: var(--brand-mint);
+      color: var(--text-primary);
     }
-    .hint { font-size: 11px; color: var(--brand-slate); margin-top: 4px; }
-    @media (max-width: 900px) {
+    .hint {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin-top: 5px;
+    }
+    .meta-caption {
+      color: var(--text-muted);
+      font-size: 12.5px;
+    }
+    @media (max-width: 960px) {
       .layout { grid-template-columns: 1fr; }
       .details-grid { grid-template-columns: 1fr; }
     }
   </style>
 </head>
 <body>
-  <div class="header">
-    <div>
-      <h2 style="margin:0; display:inline-block;">Upwork Filtered Job Feed</h2>
-      <span class="badge">Clean Scope + Client Summary + Disregard Tab</span>
-    </div>
-    <div class="nav-actions">
-      <a class="btn-nav" href="{{ url_for('dashboard_page') }}">Dashboard</a>
-      <a class="btn-nav" href="{{ url_for('download_excel_route') }}">Download Excel</a>
-      <form method="post" action="{{ url_for('analyze_prospects_route') }}" style="margin:0;">
-        <input type="hidden" name="tab" value="{{ active_tab }}" />
-        <button class="btn-nav" type="submit">Refresh Gemini Fit Scores</button>
-      </form>
-    </div>
-  </div>
-
-  <div class="layout">
-    <div>
-      <form class="panel" method="post" action="{{ url_for('save_filters_route') }}">
-        <h3>1. Your Filters</h3>
-
-        <div class="field">
-          <label for="include_keywords">Include Keywords (comma-separated)</label>
-          <input id="include_keywords" name="include_keywords" type="text" value="{{ cfg.include_keywords }}" placeholder="Enter keywords..." />
+  <div class="page-shell">
+    <div class="header">
+      <div>
+        <div class="header-title-row">
+          <h2>Upwork Filtered Job Feed</h2>
+          <span class="badge">Clean Workspace</span>
         </div>
-
-        <div class="field">
-          <label for="exclude_words">Exclude Words (comma-separated)</label>
-          <input id="exclude_words" name="exclude_words" type="text" value="{{ cfg.exclude_words }}" placeholder="Enter words to exclude..." />
-        </div>
-
-        <div class="field">
-          <label>Hourly Rate ($/hr) — applies to Hourly jobs</label>
-          <div class="range-row">
-            <input name="min_hourly_rate" type="number" step="1" min="0" value="{{ cfg.min_hourly_rate }}" placeholder="Min $/hr" />
-            <span>-</span>
-            <input name="max_hourly_rate" type="number" step="1" min="0" value="{{ cfg.max_hourly_rate }}" placeholder="Max $/hr" />
-          </div>
-        </div>
-
-        <div class="field">
-          <label>Fixed Budget ($ USD) — applies to Fixed jobs</label>
-          <div class="range-row">
-            <input name="min_budget" type="number" step="1" min="0" value="{{ cfg.min_budget }}" placeholder="Min $" />
-            <span>-</span>
-            <input name="max_budget" type="number" step="1" min="0" value="{{ cfg.max_budget }}" placeholder="Max $" />
-          </div>
-          <div class="hint">Hourly and fixed budget filters are evaluated separately by job payment type.</div>
-        </div>
-
-        <div class="field">
-          <label for="min_client_spend">Min Client Spendings ($ USD)</label>
-          <input id="min_client_spend" name="min_client_spend" type="number" step="1" min="0" value="{{ cfg.min_client_spend }}" placeholder="Enter min spend..." />
-        </div>
-
-        <div class="field">
-          <label for="client_locations">Client Locations / Countries (comma-separated)</label>
-          <input id="client_locations" name="client_locations" type="text" value="{{ cfg.client_locations }}" placeholder="Enter countries or locations..." />
-        </div>
-
-        <div class="field">
-          <label>Connects Needed (Range)</label>
-          <div class="range-row">
-            <input name="min_connects" type="number" step="1" min="0" value="{{ cfg.min_connects }}" placeholder="Min" />
-            <span>-</span>
-            <input name="max_connects" type="number" step="1" min="0" value="{{ cfg.max_connects }}" placeholder="Max" />
-          </div>
-        </div>
-
-        <input type="hidden" name="sort_by" value="{{ cfg.sort_by }}" />
-        <input type="hidden" name="tab" value="{{ active_tab }}" />
-        <button class="btn-green" type="submit">Save Filters &amp; Apply</button>
-        <button class="btn-clear" type="submit" name="clear_filters" value="1">Clear All Filters</button>
-        {% if saved_msg %}
-          <div class="status">{{ saved_msg }}</div>
-        {% endif %}
-      </form>
-
-      <form id="bulk_paste_form" class="panel" method="post" action="{{ url_for('bulk_paste_route') }}">
-        <h3>2. Bulk Paste Jobs</h3>
-        <div class="field">
-          <label for="bulk_rich_box">Paste copied Upwork job listings here (hyperlinks preserved automatically)</label>
-          <div
-            id="bulk_rich_box"
-            class="rich-paste-box"
-            contenteditable="true"
-            role="textbox"
-            aria-multiline="true"
-            data-placeholder="Paste copied Upwork job listings here..."
-          ></div>
-          <input type="hidden" id="bulk_text_input" name="bulk_text" />
-          <input type="hidden" id="bulk_html_input" name="bulk_html" />
-          <div id="link_detect_hint" class="hint">Hyperlinks from your Upwork selection will be extracted automatically on paste.</div>
-        </div>
-        <button class="btn-blue" type="submit" style="width:100%;">Import Bulk Pasted Jobs</button>
-        {% if bulk_msg %}
-          <div class="status">{{ bulk_msg }}</div>
-        {% endif %}
-      </form>
-    </div>
-
-    <div>
-      {% if not api_key_set %}
-        <div class="err">
-          GEMINI_API_KEY is not set. Configure GEMINI_API_KEY in environment variables before running app.py.
-        </div>
-      {% endif %}
-      {% if error_msg %}
-        <div class="err">{{ error_msg }}</div>
-      {% endif %}
-      {% if ai_msg %}
-        <div class="status" style="margin-bottom:12px;">{{ ai_msg }}</div>
-      {% endif %}
-
-      <div class="tabs">
-        <a class="tab-link {% if active_tab == 'all' %}active{% endif %}" href="{{ url_for('index', tab='all') }}">
-          All Filtered ({{ all_filtered_count }})
-        </a>
-        <a class="tab-link {% if active_tab == 'high_prospect' %}active{% endif %}" href="{{ url_for('index', tab='high_prospect') }}">
-          High Prospect ({{ high_count }})
-        </a>
-        <a class="tab-link {% if active_tab == 'low_prospect' %}active{% endif %}" href="{{ url_for('index', tab='low_prospect') }}">
-          Low Prospect — Don't Miss ({{ low_count }})
-        </a>
-        <a class="tab-link {% if active_tab == 'hired' %}active{% endif %}" href="{{ url_for('index', tab='hired') }}">
-          Hired ({{ hired_count }})
-        </a>
-        <a class="tab-link {% if active_tab == 'disregarded' %}active{% endif %}" href="{{ url_for('index', tab='disregarded') }}">
-          Disregarded ({{ disregarded_count }})
-        </a>
+        <p class="header-subtitle">Filter bulk-pasted listings, review work scope, track accepted/disregarded jobs, and draft Gemini proposals.</p>
       </div>
-
-      <div class="panel top-bar">
-        <div>
-          <strong>{{ jobs|length }}</strong> shown in tab
-          <span style="color:var(--brand-slate); font-size:13px;">
-            ({{ all_filtered_count }} filtered from {{ current_batch_count }} in current paste | {{ accepted_count }} accepted &amp; {{ disregarded_total_count }} disregarded in Excel)
-          </span>
-        </div>
-
-        <form class="sort-box" method="post" action="{{ url_for('save_filters_route') }}">
-          {% for k, v in cfg.items() %}
-            {% if k != 'sort_by' %}
-              <input type="hidden" name="{{ k }}" value="{{ v }}" />
-            {% endif %}
-          {% endfor %}
+      <div class="nav-actions">
+        <a class="btn-nav" href="{{ url_for('dashboard_page') }}">Dashboard</a>
+        <a class="btn-nav" href="{{ url_for('download_excel_route') }}">Download Excel</a>
+        <form method="post" action="{{ url_for('analyze_prospects_route') }}" style="margin:0;">
           <input type="hidden" name="tab" value="{{ active_tab }}" />
-          <label for="sort_by"><strong>Sort by:</strong></label>
-          <select id="sort_by" name="sort_by" onchange="this.form.submit()">
-            <option value="posted_newest" {% if cfg.sort_by == 'posted_newest' %}selected{% endif %}>Posted Time: Newest First</option>
-            <option value="posted_oldest" {% if cfg.sort_by == 'posted_oldest' %}selected{% endif %}>Posted Time: Oldest First</option>
-            <option value="proposals_low" {% if cfg.sort_by == 'proposals_low' %}selected{% endif %}>Proposals: Low to High (&lt;5 to 50+)</option>
-            <option value="proposals_high" {% if cfg.sort_by == 'proposals_high' %}selected{% endif %}>Proposals: High to Low (50+ to &lt;5)</option>
-          </select>
+          <button class="btn-nav-dark" type="submit">Refresh Gemini Fit Scores</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="layout">
+      <div>
+        <form class="panel" method="post" action="{{ url_for('save_filters_route') }}">
+          <h3>1. Your Filters</h3>
+
+          <div class="field">
+            <label for="include_keywords">Include Keywords (comma-separated)</label>
+            <input id="include_keywords" name="include_keywords" type="text" value="{{ cfg.include_keywords }}" placeholder="Enter keywords..." />
+          </div>
+
+          <div class="field">
+            <label for="exclude_words">Exclude Words (comma-separated)</label>
+            <input id="exclude_words" name="exclude_words" type="text" value="{{ cfg.exclude_words }}" placeholder="Enter words to exclude..." />
+          </div>
+
+          <div class="field">
+            <label>Hourly Rate ($/hr) — applies to Hourly jobs</label>
+            <div class="range-row">
+              <input name="min_hourly_rate" type="number" step="1" min="0" value="{{ cfg.min_hourly_rate }}" placeholder="Min $/hr" />
+              <span>–</span>
+              <input name="max_hourly_rate" type="number" step="1" min="0" value="{{ cfg.max_hourly_rate }}" placeholder="Max $/hr" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label>Fixed Budget ($ USD) — applies to Fixed jobs</label>
+            <div class="range-row">
+              <input name="min_budget" type="number" step="1" min="0" value="{{ cfg.min_budget }}" placeholder="Min $" />
+              <span>–</span>
+              <input name="max_budget" type="number" step="1" min="0" value="{{ cfg.max_budget }}" placeholder="Max $" />
+            </div>
+            <div class="hint">Hourly and fixed budget filters are evaluated separately by job payment type.</div>
+          </div>
+
+          <div class="field">
+            <label for="min_client_spend">Min Client Spendings ($ USD)</label>
+            <input id="min_client_spend" name="min_client_spend" type="number" step="1" min="0" value="{{ cfg.min_client_spend }}" placeholder="Enter min spend..." />
+          </div>
+
+          <div class="field">
+            <label for="client_locations">Client Locations / Countries (comma-separated)</label>
+            <input id="client_locations" name="client_locations" type="text" value="{{ cfg.client_locations }}" placeholder="Enter countries or locations..." />
+          </div>
+
+          <div class="field">
+            <label>Connects Needed (Range)</label>
+            <div class="range-row">
+              <input name="min_connects" type="number" step="1" min="0" value="{{ cfg.min_connects }}" placeholder="Min" />
+              <span>–</span>
+              <input name="max_connects" type="number" step="1" min="0" value="{{ cfg.max_connects }}" placeholder="Max" />
+            </div>
+          </div>
+
+          <input type="hidden" name="sort_by" value="{{ cfg.sort_by }}" />
+          <input type="hidden" name="tab" value="{{ active_tab }}" />
+          <button class="btn-dark-full" type="submit">Save Filters &amp; Apply</button>
+          <button class="btn-clear" type="submit" name="clear_filters" value="1">Clear All Filters</button>
+          {% if saved_msg %}
+            <div class="status">{{ saved_msg }}</div>
+          {% endif %}
+        </form>
+
+        <form id="bulk_paste_form" class="panel" method="post" action="{{ url_for('bulk_paste_route') }}">
+          <h3>2. Bulk Paste Jobs</h3>
+          <div class="field">
+            <label for="bulk_rich_box">Paste copied Upwork job listings here (hyperlinks preserved automatically)</label>
+            <div
+              id="bulk_rich_box"
+              class="rich-paste-box"
+              contenteditable="true"
+              role="textbox"
+              aria-multiline="true"
+              data-placeholder="Paste copied Upwork job listings here..."
+            ></div>
+            <input type="hidden" id="bulk_text_input" name="bulk_text" />
+            <input type="hidden" id="bulk_html_input" name="bulk_html" />
+            <div id="link_detect_hint" class="hint">Hyperlinks from your Upwork selection will be extracted automatically on paste.</div>
+          </div>
+          <button class="btn-dark-full" type="submit">Import Bulk Pasted Jobs</button>
+          {% if bulk_msg %}
+            <div class="status">{{ bulk_msg }}</div>
+          {% endif %}
         </form>
       </div>
 
-      {% for job in jobs %}
-        <div class="job-card">
-          <div class="job-top">
-            <div>
-              <h4>{{ job.title }}</h4>
-              {% if job.get('prospect_score') is not none %}
-                <span class="fit-pill {% if job.get('prospect_tier') == 'high_prospect' %}fit-high{% else %}fit-low{% endif %}">
-                  Fit Score: {{ job.get('prospect_score') }}/100 ({{ 'High Prospect' if job.get('prospect_tier') == 'high_prospect' else 'Low Prospect' }})
-                </span>
-                {% if job.get('prospect_reason') %}
-                  <span style="font-size:12px; color:var(--brand-slate); margin-left:6px;">{{ job.get('prospect_reason') }}</span>
-                {% endif %}
-              {% endif %}
-              {% if job.get('has_hires') %}
-                <span class="hired-pill">{{ job.get('hires_info') or 'Hired' }}</span>
-              {% endif %}
-              {% if job.get('disregarded') %}
-                <span class="disregarded-pill">Disregarded</span>
-              {% endif %}
-            </div>
-
-            <div class="card-actions">
-              <a class="btn-link" href="{{ job.get('job_url') or 'https://www.upwork.com/nx/search/jobs/' }}" target="_blank" rel="noopener noreferrer">
-                Link
-              </a>
-
-              <form method="post" action="{{ url_for('toggle_accept_job_route') }}" style="margin:0;">
-                <input type="hidden" name="job_id" value="{{ job.id }}" />
-                <input type="hidden" name="tab" value="{{ active_tab }}" />
-                <button class="{% if job.get('accepted') %}btn-accepted{% else %}btn-accept{% endif %}" type="submit">
-                  {% if job.get('accepted') %}Accepted (Perfect Fit){% else %}Accept Job{% endif %}
-                </button>
-              </form>
-
-              <form method="post" action="{{ url_for('toggle_disregard_job_route') }}" style="margin:0;">
-                <input type="hidden" name="job_id" value="{{ job.id }}" />
-                <input type="hidden" name="tab" value="{{ active_tab }}" />
-                <button class="{% if job.get('disregarded') %}btn-disregarded{% else %}btn-disregard{% endif %}" type="submit">
-                  {% if job.get('disregarded') %}Restore Job{% else %}Disregard Job{% endif %}
-                </button>
-              </form>
-
-              <form method="post" action="{{ url_for('generate_proposal_route') }}" style="margin:0;">
-                <input type="hidden" name="job_id" value="{{ job.id }}" />
-                <input type="hidden" name="tab" value="{{ active_tab }}" />
-                <button class="btn-blue" type="submit">Generate Proposal with Gemini</button>
-              </form>
-            </div>
+      <div>
+        {% if not api_key_set %}
+          <div class="err">
+            GEMINI_API_KEY is not set. Configure GEMINI_API_KEY in environment variables before running app.py.
           </div>
+        {% endif %}
+        {% if error_msg %}
+          <div class="err">{{ error_msg }}</div>
+        {% endif %}
+        {% if ai_msg %}
+          <div class="status" style="margin-top:0; margin-bottom:14px;">{{ ai_msg }}</div>
+        {% endif %}
 
-          <div class="payment-box">
-            {% if job.get('payment_verified') %}
-              <span class="pay-verified">Payment Verified</span>
-              <span>• Using Upwork since: <strong>{{ job.get('member_since') or 'Not specified' }}</strong></span>
-            {% else %}
-              <span class="pay-unverified">Payment Not Verified</span>
-              <span>• Using Upwork since: <strong>{{ job.get('member_since') or 'Not specified' }}</strong></span>
-            {% endif %}
-            <span>• Client Rating: <strong>{{ job.get('client_rating') or 'Not specified' }}</strong></span>
-          </div>
+        <div class="tabs">
+          <a class="tab-link {% if active_tab == 'all' %}active{% endif %}" href="{{ url_for('index', tab='all') }}">
+            All Filtered ({{ all_filtered_count }})
+          </a>
+          <a class="tab-link {% if active_tab == 'high_prospect' %}active{% endif %}" href="{{ url_for('index', tab='high_prospect') }}">
+            High Prospect ({{ high_count }})
+          </a>
+          <a class="tab-link {% if active_tab == 'low_prospect' %}active{% endif %}" href="{{ url_for('index', tab='low_prospect') }}">
+            Low Prospect — Don't Miss ({{ low_count }})
+          </a>
+          <a class="tab-link {% if active_tab == 'hired' %}active{% endif %}" href="{{ url_for('index', tab='hired') }}">
+            Hired ({{ hired_count }})
+          </a>
+          <a class="tab-link {% if active_tab == 'disregarded' %}active{% endif %}" href="{{ url_for('index', tab='disregarded') }}">
+            Disregarded ({{ disregarded_count }})
+          </a>
+        </div>
 
-          <div class="details-grid">
-            <div class="detail-item">
-              <strong>Client Country</strong>
-              <span>{{ job.get('client_country') or 'Not specified' }}</span>
-            </div>
-            <div class="detail-item">
-              <strong>Client Spendings</strong>
-              <span>${{ "{:,.0f}".format(job._spend_num) }}</span>
-            </div>
-            <div class="detail-item">
-              <strong>Budget Type &amp; Rate</strong>
-              <span>
-                {% if job.get('job_type') == 'hourly' or job.get('hourly_rate') is not none %}
-                  Hourly — Expected Rate: {{ ('$' ~ job.get('hourly_rate') ~ '/hr') if job.get('hourly_rate') is not none else 'Not specified' }}
-                {% else %}
-                  Fixed Budget — {{ ('$' ~ job.get('budget')) if job.get('budget') is not none else 'Not specified' }}
-                {% endif %}
-              </span>
-            </div>
-            <div class="detail-item">
-              <strong>Project Type</strong>
-              <span>{{ job.get('project_type') or 'Not specified' }}</span>
-            </div>
-            <div class="detail-item">
-              <strong>Experience Level</strong>
-              <span>{{ job.get('experience_level') or 'Not specified' }}</span>
-            </div>
-            <div class="detail-item">
-              <strong>Posted / Proposals / Connects</strong>
-              <span>{{ job.get('posted_label') or 'Not specified' }} | {{ job.get('proposals') or 'Not specified' }} | {{ job.get('connects') if job.get('connects') is not none else 'Not specified' }}</span>
-            </div>
-          </div>
-
-          <div class="summary-box">
-            <div class="summary-header">
-              <span class="summary-title">Work Summary</span>
-              <form method="post" action="{{ url_for('summarize_job_route') }}" style="margin:0;">
-                <input type="hidden" name="job_id" value="{{ job.id }}" />
-                <input type="hidden" name="tab" value="{{ active_tab }}" />
-                <button class="btn-mini" type="submit">Client Summary</button>
-              </form>
-            </div>
-            <div>{{ job.get('summary') or 'Not specified' }}</div>
-
-            {% if (summarized_job_id == job.id and expectation_summary) or job.get('client_expectation_summary') %}
-              <div class="expectation-box">{{ expectation_summary if summarized_job_id == job.id and expectation_summary else job.get('client_expectation_summary') }}</div>
-            {% endif %}
-          </div>
-
+        <div class="panel top-bar">
           <div>
-            <strong style="font-size:12px; color:var(--brand-slate); text-transform:uppercase;">Skills &amp; Full Scope:</strong>
-            {% if job.get('skills') %}
-              <div style="margin-bottom:6px;">
-                {% for skill in job.skills %}
-                  <span class="tag">{{ skill }}</span>
-                {% endfor %}
-              </div>
-            {% endif %}
-            <div class="desc">{{ job.get('description') or 'Not specified' }}</div>
+            <strong>{{ jobs|length }}</strong> shown in tab
+            <span class="meta-caption">
+              ({{ all_filtered_count }} filtered from {{ current_batch_count }} in current paste | {{ accepted_count }} accepted &amp; {{ disregarded_total_count }} disregarded in Excel)
+            </span>
           </div>
 
-          {% if (generated_job_id == job.id and proposal_text) or job.get('proposal_draft') %}
-            <div class="proposal-box">{{ proposal_text if generated_job_id == job.id and proposal_text else job.get('proposal_draft') }}</div>
-          {% endif %}
+          <form class="sort-box" method="post" action="{{ url_for('save_filters_route') }}">
+            {% for k, v in cfg.items() %}
+              {% if k != 'sort_by' %}
+                <input type="hidden" name="{{ k }}" value="{{ v }}" />
+              {% endif %}
+            {% endfor %}
+            <input type="hidden" name="tab" value="{{ active_tab }}" />
+            <label for="sort_by"><strong>Sort by:</strong></label>
+            <select id="sort_by" name="sort_by" onchange="this.form.submit()">
+              <option value="posted_newest" {% if cfg.sort_by == 'posted_newest' %}selected{% endif %}>Posted Time: Newest First</option>
+              <option value="posted_oldest" {% if cfg.sort_by == 'posted_oldest' %}selected{% endif %}>Posted Time: Oldest First</option>
+              <option value="proposals_low" {% if cfg.sort_by == 'proposals_low' %}selected{% endif %}>Proposals: Low to High (&lt;5 to 50+)</option>
+              <option value="proposals_high" {% if cfg.sort_by == 'proposals_high' %}selected{% endif %}>Proposals: High to Low (50+ to &lt;5)</option>
+            </select>
+          </form>
         </div>
-      {% else %}
-        <div class="panel">
-          {% if active_tab == 'disregarded' %}
-            No disregarded jobs match your current view. Click "Disregard Job" on any job card to move it here and save it to Excel.
-          {% else %}
-            No jobs in the current paste match your filters and tab selection. Paste jobs on the left to begin.
-          {% endif %}
-        </div>
-      {% endfor %}
+
+        {% for job in jobs %}
+          <div class="job-card">
+            <div class="job-top">
+              <div>
+                <h4>{{ job.title }}</h4>
+                <div class="pill-row">
+                  {% if job.get('prospect_score') is not none %}
+                    <span class="fit-pill {% if job.get('prospect_tier') == 'high_prospect' %}fit-high{% else %}fit-low{% endif %}">
+                      Fit Score: {{ job.get('prospect_score') }}/100 ({{ 'High Prospect' if job.get('prospect_tier') == 'high_prospect' else 'Low Prospect' }})
+                    </span>
+                    {% if job.get('prospect_reason') %}
+                      <span class="meta-caption">{{ job.get('prospect_reason') }}</span>
+                    {% endif %}
+                  {% endif %}
+                  {% if job.get('has_hires') %}
+                    <span class="hired-pill">{{ job.get('hires_info') or 'Hired' }}</span>
+                  {% endif %}
+                  {% if job.get('disregarded') %}
+                    <span class="disregarded-pill">Disregarded</span>
+                  {% endif %}
+                </div>
+              </div>
+
+              <div class="card-actions">
+                <a class="btn-outline" href="{{ job.get('job_url') or 'https://www.upwork.com/nx/search/jobs/' }}" target="_blank" rel="noopener noreferrer">
+                  Link
+                </a>
+
+                <form method="post" action="{{ url_for('toggle_accept_job_route') }}" style="margin:0;">
+                  <input type="hidden" name="job_id" value="{{ job.id }}" />
+                  <input type="hidden" name="tab" value="{{ active_tab }}" />
+                  <button class="{% if job.get('accepted') %}btn-accept-active{% else %}btn-outline{% endif %}" type="submit">
+                    {% if job.get('accepted') %}Accepted (Perfect Fit){% else %}Accept Job{% endif %}
+                  </button>
+                </form>
+
+                <form method="post" action="{{ url_for('toggle_disregard_job_route') }}" style="margin:0;">
+                  <input type="hidden" name="job_id" value="{{ job.id }}" />
+                  <input type="hidden" name="tab" value="{{ active_tab }}" />
+                  <button class="{% if job.get('disregarded') %}btn-disregard-active{% else %}btn-outline{% endif %}" type="submit">
+                    {% if job.get('disregarded') %}Restore Job{% else %}Disregard Job{% endif %}
+                  </button>
+                </form>
+
+                <form method="post" action="{{ url_for('generate_proposal_route') }}" style="margin:0;">
+                  <input type="hidden" name="job_id" value="{{ job.id }}" />
+                  <input type="hidden" name="tab" value="{{ active_tab }}" />
+                  <button class="btn-dark" type="submit">Generate Proposal with Gemini</button>
+                </form>
+              </div>
+            </div>
+
+            <div class="payment-strip">
+              {% if job.get('payment_verified') %}
+                <span class="pay-verified">Payment Verified</span>
+              {% else %}
+                <span class="pay-unverified">Payment Not Verified</span>
+              {% endif %}
+              <span>• Member since: <strong>{{ job.get('member_since') or 'Not specified' }}</strong></span>
+              <span>• Client Rating: <strong>{{ job.get('client_rating') or 'Not specified' }}</strong></span>
+            </div>
+
+            <div class="details-grid">
+              <div class="detail-item">
+                <strong>Client Country</strong>
+                <span>{{ job.get('client_country') or 'Not specified' }}</span>
+              </div>
+              <div class="detail-item">
+                <strong>Client Spendings</strong>
+                <span>${{ "{:,.0f}".format(job._spend_num) }}</span>
+              </div>
+              <div class="detail-item">
+                <strong>Budget Type &amp; Rate</strong>
+                <span>
+                  {% if job.get('job_type') == 'hourly' or job.get('hourly_rate') is not none %}
+                    Hourly — Expected Rate: {{ ('$' ~ job.get('hourly_rate') ~ '/hr') if job.get('hourly_rate') is not none else 'Not specified' }}
+                  {% else %}
+                    Fixed Budget — {{ ('$' ~ job.get('budget')) if job.get('budget') is not none else 'Not specified' }}
+                  {% endif %}
+                </span>
+              </div>
+              <div class="detail-item">
+                <strong>Project Type</strong>
+                <span>{{ job.get('project_type') or 'Not specified' }}</span>
+              </div>
+              <div class="detail-item">
+                <strong>Experience Level</strong>
+                <span>{{ job.get('experience_level') or 'Not specified' }}</span>
+              </div>
+              <div class="detail-item">
+                <strong>Posted / Proposals / Connects</strong>
+                <span>{{ job.get('posted_label') or 'Not specified' }} | {{ job.get('proposals') or 'Not specified' }} | {{ job.get('connects') if job.get('connects') is not none else 'Not specified' }}</span>
+              </div>
+            </div>
+
+            <div class="summary-box">
+              <div class="summary-header">
+                <span class="summary-title">Work Summary</span>
+                <form method="post" action="{{ url_for('summarize_job_route') }}" style="margin:0;">
+                  <input type="hidden" name="job_id" value="{{ job.id }}" />
+                  <input type="hidden" name="tab" value="{{ active_tab }}" />
+                  <button class="btn-outline" type="submit">Client Summary</button>
+                </form>
+              </div>
+              <div>{{ job.get('summary') or 'Not specified' }}</div>
+
+              {% if (summarized_job_id == job.id and expectation_summary) or job.get('client_expectation_summary') %}
+                <div class="expectation-box">{{ expectation_summary if summarized_job_id == job.id and expectation_summary else job.get('client_expectation_summary') }}</div>
+              {% endif %}
+            </div>
+
+            <div class="scope-section">
+              <span class="scope-label">Skills &amp; Full Scope</span>
+              {% if job.get('skills') %}
+                <div style="margin-bottom:6px;">
+                  {% for skill in job.skills %}
+                    <span class="tag">{{ skill }}</span>
+                  {% endfor %}
+                </div>
+              {% endif %}
+              <div class="desc">{{ job.get('description') or 'Not specified' }}</div>
+            </div>
+
+            {% if (generated_job_id == job.id and proposal_text) or job.get('proposal_draft') %}
+              <div class="proposal-box">{{ proposal_text if generated_job_id == job.id and proposal_text else job.get('proposal_draft') }}</div>
+            {% endif %}
+          </div>
+        {% else %}
+          <div class="panel">
+            {% if active_tab == 'disregarded' %}
+              No disregarded jobs match your current view. Click "Disregard Job" on any job card to move it here and save it to Excel.
+            {% else %}
+              No jobs in the current paste match your filters and tab selection. Paste jobs on the left to begin.
+            {% endif %}
+          </div>
+        {% endfor %}
+      </div>
     </div>
   </div>
 
@@ -2071,21 +2306,30 @@ DASHBOARD_TEMPLATE = """
   <title>Team Pipeline Dashboard</title>
   <style>
     :root {
-      --brand-mint: #D8E7E8;
-      --brand-navy: #16176B;
-      --brand-void: #080725;
-      --brand-blue: #0545D4;
-      --brand-slate: #689FB1;
-      --brand-terracotta: #9E6754;
+      --bg-page: #FFFFFF;
+      --bg-surface: #F8FAFC;
+      --bg-muted: #F1F5F9;
+      --border-subtle: #E2E8F0;
+      --border-strong: #CBD5E1;
+      --text-primary: #0F172A;
+      --text-secondary: #475569;
+      --text-muted: #64748B;
+      --btn-dark: #0F172A;
+      --btn-dark-hover: #1E293B;
     }
+    * { box-sizing: border-box; }
     body {
-      font-family: "Segoe UI", Arial, sans-serif;
-      margin: 24px;
-      background: var(--brand-void);
-      color: var(--brand-mint);
+      font-family: "Segoe UI", Inter, Arial, sans-serif;
+      margin: 0;
+      padding: 28px 20px 48px;
+      background: var(--bg-page);
+      color: var(--text-primary);
       line-height: 1.5;
     }
-    .container { max-width: 1200px; margin: 0 auto; }
+    .container {
+      max-width: 1200px;
+      margin: 0 auto;
+    }
     .header {
       display: flex;
       justify-content: space-between;
@@ -2093,50 +2337,99 @@ DASHBOARD_TEMPLATE = """
       margin-bottom: 24px;
       flex-wrap: wrap;
       gap: 12px;
-      background: var(--brand-navy);
-      border: 1px solid var(--brand-slate);
-      border-radius: 12px;
-      padding: 16px 20px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      padding: 18px 24px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
     }
-    .nav-actions { display: flex; gap: 10px; flex-wrap: wrap; }
-    .btn-nav {
-      background: var(--brand-blue);
-      color: var(--brand-mint);
-      border: 1px solid var(--brand-slate);
+    .header h2 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+    .nav-actions {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .btn-dark {
+      background: var(--btn-dark);
+      color: #FFFFFF;
+      border: 1px solid var(--btn-dark);
       padding: 9px 15px;
       border-radius: 8px;
       text-decoration: none;
       font-weight: 600;
       font-size: 13px;
     }
-    .btn-secondary {
-      background: var(--brand-void);
-      color: var(--brand-mint);
-      border: 1px solid var(--brand-slate);
+    .btn-dark:hover {
+      background: var(--btn-dark-hover);
+    }
+    .btn-outline {
+      background: var(--bg-page);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
       padding: 9px 15px;
       border-radius: 8px;
       text-decoration: none;
       font-weight: 600;
       font-size: 13px;
     }
-    .stats-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; margin-bottom: 24px; }
+    .btn-outline:hover {
+      background: var(--bg-muted);
+    }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 18px;
+      margin-bottom: 24px;
+    }
     .stat-card {
-      background: var(--brand-navy);
-      border: 1px solid var(--brand-slate);
-      border-radius: 12px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
       padding: 20px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
     }
-    .stat-label { font-size: 13px; color: var(--brand-slate); margin-bottom: 8px; }
-    .stat-value { font-size: 32px; font-weight: 700; color: var(--brand-mint); }
+    .stat-label {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+    }
+    .stat-value {
+      font-size: 30px;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
     .panel {
-      background: var(--brand-navy);
-      border: 1px solid var(--brand-slate);
-      border-radius: 12px;
-      padding: 18px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      padding: 20px 22px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
     }
-    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
-    th, td { text-align: left; padding: 10px; border-bottom: 1px solid var(--brand-slate); }
-    th { color: var(--brand-slate); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 12px;
+      font-size: 13px;
+      background: var(--bg-page);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    th, td {
+      text-align: left;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    th {
+      color: var(--text-secondary);
+      background: var(--bg-muted);
+      font-weight: 600;
+    }
     @media (max-width: 900px) {
       .stats-grid { grid-template-columns: 1fr 1fr; }
     }
@@ -2145,10 +2438,10 @@ DASHBOARD_TEMPLATE = """
 <body>
   <div class="container">
     <div class="header">
-      <h2 style="margin:0;">Upwork Pipeline Dashboard</h2>
+      <h2>Upwork Pipeline Dashboard</h2>
       <div class="nav-actions">
-        <a class="btn-secondary" href="{{ url_for('download_excel_route') }}">Download Excel</a>
-        <a class="btn-nav" href="{{ url_for('index') }}">Back to Job Feed</a>
+        <a class="btn-outline" href="{{ url_for('download_excel_route') }}">Download Excel</a>
+        <a class="btn-dark" href="{{ url_for('index') }}">Back to Job Feed</a>
       </div>
     </div>
 
@@ -2205,7 +2498,7 @@ DASHBOARD_TEMPLATE = """
           </tbody>
         </table>
       {% else %}
-        <p style="color:var(--brand-slate); margin-bottom:0;">No jobs marked as accepted yet. Click "Accept Job" on any job in the feed.</p>
+        <p style="color:var(--text-muted); margin-bottom:0;">No jobs marked as accepted yet. Click "Accept Job" on any job in the feed.</p>
       {% endif %}
     </div>
   </div>
