@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
-from flask import Flask, redirect, render_template_string, request, send_file, url_for
+from flask import Flask, jsonify, redirect, render_template_string, request, send_file, url_for
 
 try:
     import openpyxl
@@ -102,6 +102,20 @@ EXCEL_HEADERS = [
 app = Flask(__name__)
 
 
+def _add_cors_headers(response):
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    return response
+
+
+@app.after_request
+def after_request_cors(response):
+    if request.path.startswith("/api/"):
+        return _add_cors_headers(response)
+    return response
+
+
 class _AnchorExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
@@ -162,7 +176,10 @@ def _match_url_from_html_links(
     used_urls: set[str],
 ) -> str:
     title_low = re.sub(r"\s+", " ", (title or "").strip().lower())
-    title_words = {w for w in re.findall(r"[a-z0-9]{3,}", title_low) if w not in {"the", "and", "for", "with", "from"}}
+    title_words = {
+        w for w in re.findall(r"[a-z0-9]{3,}", title_low)
+        if w not in {"the", "and", "for", "with", "from"}
+    }
 
     for link in html_links:
         href = link["href"]
@@ -1434,6 +1451,234 @@ def generate_proposal_text(job: dict[str, Any]) -> str:
     return (response.text or "").strip()
 
 
+# --- Team Extension JSON API Routes ---
+
+@app.route("/api/health", methods=["GET", "OPTIONS"])
+def api_health():
+    if request.method == "OPTIONS":
+        return _add_cors_headers(app.make_response(("", 204)))
+    return jsonify({"ok": True, "service": "upwork-job-filter", "model": GEMINI_MODEL_ID})
+
+
+@app.route("/api/sync-jobs", methods=["POST", "OPTIONS"])
+def api_sync_jobs():
+    if request.method == "OPTIONS":
+        return _add_cors_headers(app.make_response(("", 204)))
+
+    payload = request.get_json(silent=True) or {}
+    bulk_text = str(payload.get("bulk_text") or "")
+    bulk_html = str(payload.get("bulk_html") or "")
+    incoming_jobs = payload.get("jobs")
+
+    if isinstance(incoming_jobs, list) and incoming_jobs:
+        existing = load_jobs()
+        existing_by_id = {str(j.get("id")): dict(j) for j in existing}
+        batch_ids: list[str] = []
+
+        for idx, raw in enumerate(incoming_jobs):
+            if not isinstance(raw, dict):
+                continue
+            norm = _normalize_job_record(raw, idx)
+            jid = str(norm["id"])
+            batch_ids.append(jid)
+            if jid not in existing_by_id:
+                existing_by_id[jid] = norm
+            else:
+                for field in (
+                    "title",
+                    "description",
+                    "summary",
+                    "job_url",
+                    "has_hires",
+                    "hires_info",
+                    "job_type",
+                    "budget",
+                    "hourly_rate",
+                    "client_spend",
+                    "client_rating",
+                    "payment_verified",
+                    "member_since",
+                    "proposals",
+                    "location",
+                    "client_country",
+                    "experience_level",
+                    "project_type",
+                    "connects",
+                    "posted_minutes_ago",
+                    "posted_label",
+                    "skills",
+                ):
+                    if norm.get(field) not in (None, "", []):
+                        existing_by_id[jid][field] = norm[field]
+
+        save_jobs(list(existing_by_id.values()))
+        save_batch_ids(batch_ids)
+        batch_cnt = len(batch_ids)
+    else:
+        batch_cnt, _ = replace_active_batch_jobs(bulk_text, bulk_html=bulk_html)
+
+    cfg = load_filters()
+    all_jobs = load_jobs()
+    batch_jobs = get_active_batch_jobs(all_jobs)
+    filtered = filter_and_sort_jobs(batch_jobs, cfg)
+    return jsonify({"ok": True, "batch_count": batch_cnt, "filtered_count": len(filtered), "jobs": filtered})
+
+
+@app.route("/api/feed", methods=["GET", "OPTIONS"])
+def api_feed():
+    if request.method == "OPTIONS":
+        return _add_cors_headers(app.make_response(("", 204)))
+    tab = (request.args.get("tab") or "all").strip().lower()
+    if tab not in ALLOWED_TABS:
+        tab = "all"
+
+    cfg = load_filters()
+    all_jobs = load_jobs()
+    batch_jobs = get_active_batch_jobs(all_jobs)
+    filtered_all = filter_and_sort_jobs(batch_jobs, cfg)
+
+    active_filtered = [j for j in filtered_all if not _parse_bool(j.get("disregarded"))]
+    disregarded_filtered = [j for j in filtered_all if _parse_bool(j.get("disregarded"))]
+    disregarded_all = [j for j in all_jobs if _parse_bool(j.get("disregarded"))]
+    high_jobs = [
+        j for j in active_filtered
+        if (j.get("prospect_tier") == "high_prospect") or ((j.get("prospect_score") or 0) >= 60)
+    ]
+    low_jobs = [j for j in active_filtered if j not in high_jobs]
+    hired_jobs = [j for j in filtered_all if _parse_bool(j.get("has_hires"))]
+
+    if tab == "high_prospect":
+        shown = sorted(high_jobs, key=lambda j: (j.get("prospect_score") or 0), reverse=True)
+    elif tab == "low_prospect":
+        shown = sorted(low_jobs, key=lambda j: (j.get("prospect_score") or 0), reverse=False)
+    elif tab == "hired":
+        shown = hired_jobs
+    elif tab == "disregarded":
+        shown = disregarded_filtered if disregarded_filtered else disregarded_all
+    else:
+        shown = active_filtered
+
+    return jsonify({
+        "ok": True,
+        "tab": tab,
+        "filters": cfg,
+        "counts": {
+            "batch": len(batch_jobs),
+            "all": len(active_filtered),
+            "high_prospect": len(high_jobs),
+            "low_prospect": len(low_jobs),
+            "hired": len(hired_jobs),
+            "disregarded": len(disregarded_filtered) if disregarded_filtered else len(disregarded_all),
+            "accepted_total": sum(1 for j in all_jobs if _parse_bool(j.get("accepted"))),
+            "disregarded_total": len(disregarded_all),
+        },
+        "jobs": shown,
+    })
+
+
+@app.route("/api/filters", methods=["POST", "OPTIONS"])
+def api_save_filters():
+    if request.method == "OPTIONS":
+        return _add_cors_headers(app.make_response(("", 204)))
+    data = request.get_json(silent=True) or {}
+    if data.get("clear_filters"):
+        current_sort = load_filters().get("sort_by", "posted_newest")
+        cleared = dict(EMPTY_FILTERS)
+        cleared["sort_by"] = current_sort
+        cfg = save_filters(cleared)
+    else:
+        current = load_filters()
+        for k in EMPTY_FILTERS:
+            if k in data:
+                current[k] = _stringify_value(data.get(k))
+        cfg = save_filters(current)
+    return jsonify({"ok": True, "filters": cfg})
+
+
+@app.route("/api/toggle-accept", methods=["POST", "OPTIONS"])
+def api_toggle_accept():
+    if request.method == "OPTIONS":
+        return _add_cors_headers(app.make_response(("", 204)))
+    job_id = str((request.get_json(silent=True) or {}).get("job_id") or "").strip()
+    all_jobs = load_jobs()
+    updated_job = None
+    for j in all_jobs:
+        if str(j.get("id")) == job_id:
+            nxt = not _parse_bool(j.get("accepted"))
+            j["accepted"] = nxt
+            if nxt:
+                j["disregarded"] = False
+            updated_job = j
+            break
+    save_jobs(all_jobs)
+    return jsonify({"ok": True, "job": updated_job})
+
+
+@app.route("/api/toggle-disregard", methods=["POST", "OPTIONS"])
+def api_toggle_disregard():
+    if request.method == "OPTIONS":
+        return _add_cors_headers(app.make_response(("", 204)))
+    job_id = str((request.get_json(silent=True) or {}).get("job_id") or "").strip()
+    all_jobs = load_jobs()
+    updated_job = None
+    for j in all_jobs:
+        if str(j.get("id")) == job_id:
+            nxt = not _parse_bool(j.get("disregarded"))
+            j["disregarded"] = nxt
+            if nxt:
+                j["accepted"] = False
+            updated_job = j
+            break
+    save_jobs(all_jobs)
+    return jsonify({"ok": True, "job": updated_job})
+
+
+@app.route("/api/summarize", methods=["POST", "OPTIONS"])
+def api_summarize():
+    if request.method == "OPTIONS":
+        return _add_cors_headers(app.make_response(("", 204)))
+    job_id = str((request.get_json(silent=True) or {}).get("job_id") or "").strip()
+    all_jobs = load_jobs()
+    target = next((j for j in all_jobs if str(j.get("id")) == job_id), None)
+    if not target:
+        return jsonify({"ok": False, "error": "Job not found"}), 404
+    summary = generate_client_expectation_summary(target)
+    target["summary"] = summary
+    target["client_expectation_summary"] = summary
+    save_jobs(all_jobs)
+    return jsonify({"ok": True, "job_id": job_id, "summary": summary})
+
+
+@app.route("/api/generate-proposal", methods=["POST", "OPTIONS"])
+def api_generate_proposal():
+    if request.method == "OPTIONS":
+        return _add_cors_headers(app.make_response(("", 204)))
+    job_id = str((request.get_json(silent=True) or {}).get("job_id") or "").strip()
+    all_jobs = load_jobs()
+    target = next((j for j in all_jobs if str(j.get("id")) == job_id), None)
+    if not target:
+        return jsonify({"ok": False, "error": "Job not found"}), 404
+    try:
+        proposal = generate_proposal_text(target)
+        target["proposal_draft"] = proposal
+        save_jobs(all_jobs)
+        return jsonify({"ok": True, "job_id": job_id, "proposal": proposal})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.route("/api/score-prospects", methods=["POST", "OPTIONS"])
+def api_score_prospects():
+    if request.method == "OPTIONS":
+        return _add_cors_headers(app.make_response(("", 204)))
+    all_jobs = load_jobs()
+    batch_ids = set(load_batch_ids() or [])
+    _, msg = score_jobs_with_gemini(all_jobs, target_ids=batch_ids if batch_ids else None)
+    return jsonify({"ok": True, "message": msg})
+
+
+# --- Web UI ---
+
 FEED_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en">
@@ -1474,521 +1719,136 @@ FEED_TEMPLATE = """
       color: var(--text-primary);
       line-height: 1.5;
     }
-    .page-shell {
-      max-width: 1380px;
-      margin: 0 auto;
-    }
+    .page-shell { max-width: 1380px; margin: 0 auto; }
     .header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 16px;
-      flex-wrap: wrap;
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      border-radius: 14px;
-      padding: 18px 24px;
-      margin-bottom: 24px;
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap;
+      background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px;
+      padding: 18px 24px; margin-bottom: 24px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
     }
-    .header-title-row {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-    .header h2 {
-      margin: 0;
-      font-size: 20px;
-      font-weight: 700;
-      letter-spacing: -0.015em;
-      color: var(--text-primary);
-    }
-    .header-subtitle {
-      margin: 3px 0 0;
-      font-size: 13px;
-      color: var(--text-muted);
-    }
+    .header-title-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .header h2 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.015em; color: var(--text-primary); }
+    .header-subtitle { margin: 3px 0 0; font-size: 13px; color: var(--text-muted); }
     .badge {
-      background: var(--bg-muted);
-      color: var(--text-secondary);
-      border: 1px solid var(--border-subtle);
-      font-size: 11.5px;
-      padding: 4px 10px;
-      border-radius: 999px;
-      font-weight: 600;
+      background: var(--bg-muted); color: var(--text-secondary); border: 1px solid var(--border-subtle);
+      font-size: 11.5px; padding: 4px 10px; border-radius: 999px; font-weight: 600;
     }
-    .nav-actions {
-      display: flex;
-      gap: 10px;
-      align-items: center;
-      flex-wrap: wrap;
-    }
+    .nav-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
     .btn-nav {
-      background: var(--bg-page);
-      color: var(--text-primary);
-      border: 1px solid var(--border-strong);
-      padding: 8px 14px;
-      border-radius: 8px;
-      text-decoration: none;
-      font-weight: 600;
-      font-size: 13px;
-      cursor: pointer;
-      transition: background 0.15s ease, border-color 0.15s ease;
+      background: var(--bg-page); color: var(--text-primary); border: 1px solid var(--border-strong);
+      padding: 8px 14px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 13px; cursor: pointer;
     }
-    .btn-nav:hover {
-      background: var(--bg-muted);
-      border-color: var(--text-secondary);
-    }
+    .btn-nav:hover { background: var(--bg-muted); border-color: var(--text-secondary); }
     .btn-nav-dark {
-      background: var(--btn-dark);
-      color: #FFFFFF;
-      border: 1px solid var(--btn-dark);
-      padding: 8px 14px;
-      border-radius: 8px;
-      text-decoration: none;
-      font-weight: 600;
-      font-size: 13px;
-      cursor: pointer;
-      transition: background 0.15s ease;
+      background: var(--btn-dark); color: #FFFFFF; border: 1px solid var(--btn-dark);
+      padding: 8px 14px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 13px; cursor: pointer;
     }
-    .btn-nav-dark:hover {
-      background: var(--btn-dark-hover);
-    }
-    .layout {
-      display: grid;
-      grid-template-columns: 336px minmax(0, 1fr);
-      gap: 24px;
-      align-items: start;
-    }
+    .btn-nav-dark:hover { background: var(--btn-dark-hover); }
+    .layout { display: grid; grid-template-columns: 336px minmax(0, 1fr); gap: 24px; align-items: start; }
     .panel {
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      border-radius: 14px;
-      padding: 20px;
-      margin-bottom: 18px;
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+      background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px;
+      padding: 20px; margin-bottom: 18px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
     }
-    h3 {
-      margin: 0 0 14px;
-      font-size: 15px;
-      font-weight: 700;
-      color: var(--text-primary);
-      letter-spacing: -0.01em;
-    }
-    h4 {
-      margin: 0 0 8px;
-      font-size: 17px;
-      font-weight: 700;
-      color: var(--text-primary);
-      letter-spacing: -0.01em;
-    }
-    .field {
-      margin-bottom: 14px;
-    }
-    .field label {
-      display: block;
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--text-secondary);
-      margin-bottom: 5px;
-    }
-    .range-row {
-      display: flex;
-      gap: 8px;
-      align-items: center;
-      color: var(--text-muted);
-    }
+    h3 { margin: 0 0 14px; font-size: 15px; font-weight: 700; color: var(--text-primary); }
+    h4 { margin: 0 0 8px; font-size: 17px; font-weight: 700; color: var(--text-primary); }
+    .field { margin-bottom: 14px; }
+    .field label { display: block; font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 5px; }
+    .range-row { display: flex; gap: 8px; align-items: center; color: var(--text-muted); }
     input, select, textarea, .rich-paste-box {
-      width: 100%;
-      padding: 8px 11px;
-      border: 1px solid var(--border-strong);
-      background: var(--bg-page);
-      color: var(--text-primary);
-      border-radius: 8px;
-      font-size: 13px;
-      transition: border-color 0.15s ease, box-shadow 0.15s ease;
-    }
-    input:focus, select:focus, textarea:focus, .rich-paste-box:focus {
-      outline: none;
-      border-color: var(--btn-dark);
-      box-shadow: 0 0 0 3px rgba(15, 23, 42, 0.08);
-    }
-    input::placeholder, textarea::placeholder {
-      color: var(--text-muted);
+      width: 100%; padding: 8px 11px; border: 1px solid var(--border-strong); background: var(--bg-page);
+      color: var(--text-primary); border-radius: 8px; font-size: 13px;
     }
     .rich-paste-box {
-      min-height: 128px;
-      max-height: 220px;
-      overflow-y: auto;
-      white-space: pre-wrap;
-      word-break: break-word;
-      cursor: text;
+      min-height: 128px; max-height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; cursor: text;
     }
-    .rich-paste-box:empty::before {
-      content: attr(data-placeholder);
-      color: var(--text-muted);
-      pointer-events: none;
-    }
-    .rich-paste-box a {
-      color: var(--accent-blue-text);
-      text-decoration: underline;
-    }
+    .rich-paste-box:empty::before { content: attr(data-placeholder); color: var(--text-muted); pointer-events: none; }
     .btn-dark-full {
-      background: var(--btn-dark);
-      color: #FFFFFF;
-      border: 1px solid var(--btn-dark);
-      padding: 10px 14px;
-      border-radius: 8px;
-      cursor: pointer;
-      font-weight: 600;
-      font-size: 13px;
-      width: 100%;
-      transition: background 0.15s ease;
+      background: var(--btn-dark); color: #FFFFFF; border: 1px solid var(--btn-dark); padding: 10px 14px;
+      border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px; width: 100%;
     }
-    .btn-dark-full:hover {
-      background: var(--btn-dark-hover);
-    }
+    .btn-dark-full:hover { background: var(--btn-dark-hover); }
     .btn-dark {
-      background: var(--btn-dark);
-      color: #FFFFFF;
-      border: 1px solid var(--btn-dark);
-      padding: 8px 13px;
-      border-radius: 8px;
-      cursor: pointer;
-      font-weight: 600;
-      font-size: 12.5px;
-      transition: background 0.15s ease;
+      background: var(--btn-dark); color: #FFFFFF; border: 1px solid var(--btn-dark); padding: 8px 13px;
+      border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 12.5px;
     }
-    .btn-dark:hover {
-      background: var(--btn-dark-hover);
-    }
+    .btn-dark:hover { background: var(--btn-dark-hover); }
     .btn-outline {
-      background: var(--bg-page);
-      color: var(--text-primary);
-      border: 1px solid var(--border-strong);
-      padding: 7px 12px;
-      border-radius: 8px;
-      cursor: pointer;
-      font-weight: 600;
-      font-size: 12.5px;
-      text-decoration: none;
-      display: inline-flex;
-      align-items: center;
-      transition: background 0.15s ease, border-color 0.15s ease;
+      background: var(--bg-page); color: var(--text-primary); border: 1px solid var(--border-strong); padding: 7px 12px;
+      border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 12.5px; text-decoration: none; display: inline-flex; align-items: center;
     }
-    .btn-outline:hover {
-      background: var(--bg-muted);
-      border-color: var(--text-secondary);
-    }
+    .btn-outline:hover { background: var(--bg-muted); border-color: var(--text-secondary); }
     .btn-accept-active {
-      background: var(--accent-sage-bg);
-      color: var(--accent-sage-text);
-      border: 1px solid var(--accent-sage-border);
-      padding: 8px 12px;
-      border-radius: 8px;
-      cursor: pointer;
-      font-weight: 600;
-      font-size: 12.5px;
+      background: var(--accent-sage-bg); color: var(--accent-sage-text); border: 1px solid var(--accent-sage-border);
+      padding: 8px 12px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 12.5px;
     }
     .btn-disregard-active {
-      background: var(--accent-rose-bg);
-      color: var(--accent-rose-text);
-      border: 1px solid var(--accent-rose-border);
-      padding: 8px 12px;
-      border-radius: 8px;
-      cursor: pointer;
-      font-weight: 600;
-      font-size: 12.5px;
+      background: var(--accent-rose-bg); color: var(--accent-rose-text); border: 1px solid var(--accent-rose-border);
+      padding: 8px 12px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 12.5px;
     }
     .btn-clear {
-      background: var(--bg-page);
-      color: var(--text-secondary);
-      border: 1px solid var(--border-subtle);
-      padding: 8px 12px;
-      border-radius: 8px;
-      cursor: pointer;
-      font-weight: 600;
-      font-size: 12.5px;
-      width: 100%;
-      margin-top: 8px;
-      transition: background 0.15s ease, color 0.15s ease;
+      background: var(--bg-page); color: var(--text-secondary); border: 1px solid var(--border-subtle); padding: 8px 12px;
+      border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 12.5px; width: 100%; margin-top: 8px;
     }
-    .btn-clear:hover {
-      background: var(--bg-muted);
-      color: var(--text-primary);
-    }
-    .top-bar {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 12px;
-      padding: 14px 18px;
-    }
-    .tabs {
-      display: flex;
-      gap: 8px;
-      margin-bottom: 14px;
-      flex-wrap: wrap;
-    }
+    .top-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 14px 18px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
     .tab-link {
-      padding: 8px 14px;
-      border-radius: 8px;
-      text-decoration: none;
-      font-size: 13px;
-      font-weight: 600;
-      background: var(--bg-surface);
-      color: var(--text-secondary);
-      border: 1px solid var(--border-subtle);
-      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+      padding: 8px 14px; border-radius: 8px; text-decoration: none; font-size: 13px; font-weight: 600;
+      background: var(--bg-surface); color: var(--text-secondary); border: 1px solid var(--border-subtle);
     }
-    .tab-link:hover {
-      background: var(--bg-muted);
-      color: var(--text-primary);
-    }
-    .tab-link.active {
-      background: var(--btn-dark);
-      color: #FFFFFF;
-      border-color: var(--btn-dark);
-    }
-    .sort-box {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .sort-box label {
-      font-size: 12.5px;
-      color: var(--text-secondary);
-    }
-    .sort-box select {
-      width: auto;
-      min-width: 225px;
-    }
+    .tab-link.active { background: var(--btn-dark); color: #FFFFFF; border-color: var(--btn-dark); }
+    .sort-box { display: flex; align-items: center; gap: 8px; }
+    .sort-box select { width: auto; min-width: 225px; }
     .job-card {
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      border-radius: 14px;
-      padding: 20px 22px;
-      margin-bottom: 16px;
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+      background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px;
+      padding: 20px 22px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
     }
-    .job-top {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      gap: 14px;
-      flex-wrap: wrap;
-    }
-    .pill-row {
-      display: flex;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 6px;
-    }
-    .card-actions {
-      display: flex;
-      gap: 8px;
-      flex-wrap: wrap;
-      align-items: center;
-    }
+    .job-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; flex-wrap: wrap; }
+    .pill-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+    .card-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     .payment-strip {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 10px;
-      background: var(--bg-page);
-      border: 1px solid var(--border-subtle);
-      border-radius: 8px;
-      padding: 8px 12px;
-      margin: 12px 0;
-      font-size: 12.5px;
-      color: var(--text-secondary);
+      display: flex; flex-wrap: wrap; align-items: center; gap: 10px; background: var(--bg-page);
+      border: 1px solid var(--border-subtle); border-radius: 8px; padding: 8px 12px; margin: 12px 0; font-size: 12.5px; color: var(--text-secondary);
     }
     .pay-verified {
-      color: var(--accent-sage-text);
-      background: var(--accent-sage-bg);
-      border: 1px solid var(--accent-sage-border);
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-weight: 600;
-      font-size: 11.5px;
+      color: var(--accent-sage-text); background: var(--accent-sage-bg); border: 1px solid var(--accent-sage-border);
+      padding: 2px 8px; border-radius: 999px; font-weight: 600; font-size: 11.5px;
     }
     .pay-unverified {
-      color: var(--accent-rose-text);
-      background: var(--accent-rose-bg);
-      border: 1px solid var(--accent-rose-border);
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-weight: 600;
-      font-size: 11.5px;
+      color: var(--accent-rose-text); background: var(--accent-rose-bg); border: 1px solid var(--accent-rose-border);
+      padding: 2px 8px; border-radius: 999px; font-weight: 600; font-size: 11.5px;
     }
     .details-grid {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(170px, 1fr));
-      gap: 12px 16px;
-      background: var(--bg-page);
-      border: 1px solid var(--border-subtle);
-      border-radius: 10px;
-      padding: 14px;
-      margin: 12px 0;
-      font-size: 13px;
+      display: grid; grid-template-columns: repeat(3, minmax(170px, 1fr)); gap: 12px 16px;
+      background: var(--bg-page); border: 1px solid var(--border-subtle); border-radius: 10px; padding: 14px; margin: 12px 0; font-size: 13px;
     }
     .detail-item strong {
-      color: var(--text-muted);
-      display: block;
-      font-size: 11px;
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      margin-bottom: 2px;
+      color: var(--text-muted); display: block; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 2px;
     }
-    .detail-item span {
-      color: var(--text-primary);
-      font-weight: 600;
-    }
+    .detail-item span { color: var(--text-primary); font-weight: 600; }
     .summary-box {
-      background: var(--bg-page);
-      border: 1px solid var(--border-subtle);
-      border-left: 3px solid var(--text-secondary);
-      border-radius: 10px;
-      padding: 12px 14px;
-      margin: 12px 0;
-      font-size: 13.5px;
-      color: var(--text-primary);
+      background: var(--bg-page); border: 1px solid var(--border-subtle); border-left: 3px solid var(--text-secondary);
+      border-radius: 10px; padding: 12px 14px; margin: 12px 0; font-size: 13.5px; color: var(--text-primary);
     }
-    .summary-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-      margin-bottom: 6px;
-      flex-wrap: wrap;
-    }
-    .summary-title {
-      font-weight: 700;
-      color: var(--text-secondary);
-      font-size: 11.5px;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-    }
-    .summary-pointers {
-      white-space: pre-line;
-      line-height: 1.6;
-      color: var(--text-primary);
-    }
-    .scope-section {
-      margin-top: 12px;
-      padding-top: 10px;
-      border-top: 1px solid var(--border-subtle);
-    }
-    .scope-label {
-      font-size: 11.5px;
-      font-weight: 700;
-      color: var(--text-secondary);
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      display: block;
-      margin-bottom: 6px;
-    }
-    .desc {
-      font-size: 13.5px;
-      color: var(--text-secondary);
-      line-height: 1.6;
-      margin: 8px 0 0;
-    }
+    .summary-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+    .summary-title { font-weight: 700; color: var(--text-secondary); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .summary-pointers { white-space: pre-line; line-height: 1.6; color: var(--text-primary); }
+    .scope-section { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-subtle); }
+    .scope-label { font-size: 11.5px; font-weight: 700; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.04em; display: block; margin-bottom: 6px; }
+    .desc { font-size: 13.5px; color: var(--text-secondary); line-height: 1.6; margin: 8px 0 0; }
     .tag {
-      display: inline-block;
-      background: var(--bg-page);
-      color: var(--text-secondary);
-      border: 1px solid var(--border-subtle);
-      font-size: 11.5px;
-      font-weight: 500;
-      padding: 3px 9px;
-      border-radius: 999px;
-      margin-right: 6px;
-      margin-top: 4px;
+      display: inline-block; background: var(--bg-page); color: var(--text-secondary); border: 1px solid var(--border-subtle);
+      font-size: 11.5px; font-weight: 500; padding: 3px 9px; border-radius: 999px; margin-right: 6px; margin-top: 4px;
     }
-    .fit-pill {
-      display: inline-block;
-      font-size: 11.5px;
-      padding: 3px 9px;
-      border-radius: 999px;
-      font-weight: 600;
-    }
-    .fit-high {
-      background: var(--accent-blue-bg);
-      color: var(--accent-blue-text);
-      border: 1px solid var(--accent-blue-border);
-    }
-    .fit-low {
-      background: var(--accent-amber-bg);
-      color: var(--accent-amber-text);
-      border: 1px solid var(--accent-amber-border);
-    }
-    .hired-pill {
-      display: inline-block;
-      font-size: 11.5px;
-      padding: 3px 9px;
-      border-radius: 999px;
-      font-weight: 600;
-      background: var(--accent-sage-bg);
-      color: var(--accent-sage-text);
-      border: 1px solid var(--accent-sage-border);
-    }
-    .disregarded-pill {
-      display: inline-block;
-      font-size: 11.5px;
-      padding: 3px 9px;
-      border-radius: 999px;
-      font-weight: 600;
-      background: var(--accent-rose-bg);
-      color: var(--accent-rose-text);
-      border: 1px solid var(--accent-rose-border);
-    }
-    .status {
-      font-size: 12px;
-      color: var(--accent-sage-text);
-      background: var(--accent-sage-bg);
-      border: 1px solid var(--accent-sage-border);
-      padding: 8px 12px;
-      border-radius: 8px;
-      margin-top: 10px;
-      font-weight: 500;
-    }
-    .err {
-      font-size: 12.5px;
-      color: var(--accent-rose-text);
-      background: var(--accent-rose-bg);
-      border: 1px solid var(--accent-rose-border);
-      padding: 10px 14px;
-      border-radius: 8px;
-      margin-bottom: 12px;
-      font-weight: 500;
-    }
-    .proposal-box {
-      margin-top: 12px;
-      background: var(--bg-page);
-      border: 1px solid var(--border-strong);
-      border-radius: 10px;
-      padding: 14px;
-      white-space: pre-wrap;
-      font-size: 13px;
-      color: var(--text-primary);
-    }
-    .hint {
-      font-size: 11.5px;
-      color: var(--text-muted);
-      margin-top: 5px;
-    }
-    .meta-caption {
-      color: var(--text-muted);
-      font-size: 12.5px;
-    }
-    @media (max-width: 960px) {
-      .layout { grid-template-columns: 1fr; }
-      .details-grid { grid-template-columns: 1fr; }
-    }
+    .fit-pill { display: inline-block; font-size: 11.5px; padding: 3px 9px; border-radius: 999px; font-weight: 600; }
+    .fit-high { background: var(--accent-blue-bg); color: var(--accent-blue-text); border: 1px solid var(--accent-blue-border); }
+    .fit-low { background: var(--accent-amber-bg); color: var(--accent-amber-text); border: 1px solid var(--accent-amber-border); }
+    .hired-pill { display: inline-block; font-size: 11.5px; padding: 3px 9px; border-radius: 999px; font-weight: 600; background: var(--accent-sage-bg); color: var(--accent-sage-text); border: 1px solid var(--accent-sage-border); }
+    .disregarded-pill { display: inline-block; font-size: 11.5px; padding: 3px 9px; border-radius: 999px; font-weight: 600; background: var(--accent-rose-bg); color: var(--accent-rose-text); border: 1px solid var(--accent-rose-border); }
+    .status { font-size: 12px; color: var(--accent-sage-text); background: var(--accent-sage-bg); border: 1px solid var(--accent-sage-border); padding: 8px 12px; border-radius: 8px; margin-top: 10px; font-weight: 500; }
+    .err { font-size: 12.5px; color: var(--accent-rose-text); background: var(--accent-rose-bg); border: 1px solid var(--accent-rose-border); padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; font-weight: 500; }
+    .proposal-box { margin-top: 12px; background: var(--bg-page); border: 1px solid var(--border-strong); border-radius: 10px; padding: 14px; white-space: pre-wrap; font-size: 13px; color: var(--text-primary); }
+    .hint { font-size: 11.5px; color: var(--text-muted); margin-top: 5px; }
+    .meta-caption { color: var(--text-muted); font-size: 12.5px; }
+    @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } .details-grid { grid-template-columns: 1fr; } }
   </style>
 </head>
 <body>
@@ -2284,7 +2144,7 @@ FEED_TEMPLATE = """
             {% if active_tab == 'disregarded' %}
               No disregarded jobs match your current view. Click "Disregard Job" on any job card to move it here and save it to Excel.
             {% else %}
-              No jobs in the current paste match your filters and tab selection. Paste jobs on the left to begin.
+              No jobs in the current paste match your filters and tab selection. Paste jobs on the left or auto-read from the Chrome extension.
             {% endif %}
           </div>
         {% endfor %}
@@ -2330,133 +2190,31 @@ DASHBOARD_TEMPLATE = """
   <title>Team Pipeline Dashboard</title>
   <style>
     :root {
-      --bg-page: #FFFFFF;
-      --bg-surface: #F8FAFC;
-      --bg-muted: #F1F5F9;
-      --border-subtle: #E2E8F0;
-      --border-strong: #CBD5E1;
-      --text-primary: #0F172A;
-      --text-secondary: #475569;
-      --text-muted: #64748B;
-      --btn-dark: #0F172A;
-      --btn-dark-hover: #1E293B;
+      --bg-page: #FFFFFF; --bg-surface: #F8FAFC; --bg-muted: #F1F5F9;
+      --border-subtle: #E2E8F0; --border-strong: #CBD5E1;
+      --text-primary: #0F172A; --text-secondary: #475569; --text-muted: #64748B;
+      --btn-dark: #0F172A; --btn-dark-hover: #1E293B;
     }
     * { box-sizing: border-box; }
-    body {
-      font-family: "Segoe UI", Inter, Arial, sans-serif;
-      margin: 0;
-      padding: 28px 20px 48px;
-      background: var(--bg-page);
-      color: var(--text-primary);
-      line-height: 1.5;
-    }
-    .container {
-      max-width: 1200px;
-      margin: 0 auto;
-    }
+    body { font-family: "Segoe UI", Inter, Arial, sans-serif; margin: 0; padding: 28px 20px 48px; background: var(--bg-page); color: var(--text-primary); line-height: 1.5; }
+    .container { max-width: 1200px; margin: 0 auto; }
     .header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 24px;
-      flex-wrap: wrap;
-      gap: 12px;
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      border-radius: 14px;
-      padding: 18px 24px;
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 12px;
+      background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px; padding: 18px 24px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
     }
-    .header h2 {
-      margin: 0;
-      font-size: 20px;
-      font-weight: 700;
-      color: var(--text-primary);
-    }
-    .nav-actions {
-      display: flex;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-    .btn-dark {
-      background: var(--btn-dark);
-      color: #FFFFFF;
-      border: 1px solid var(--btn-dark);
-      padding: 9px 15px;
-      border-radius: 8px;
-      text-decoration: none;
-      font-weight: 600;
-      font-size: 13px;
-    }
-    .btn-dark:hover {
-      background: var(--btn-dark-hover);
-    }
-    .btn-outline {
-      background: var(--bg-page);
-      color: var(--text-primary);
-      border: 1px solid var(--border-strong);
-      padding: 9px 15px;
-      border-radius: 8px;
-      text-decoration: none;
-      font-weight: 600;
-      font-size: 13px;
-    }
-    .btn-outline:hover {
-      background: var(--bg-muted);
-    }
-    .stats-grid {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 18px;
-      margin-bottom: 24px;
-    }
-    .stat-card {
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      border-radius: 14px;
-      padding: 20px;
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
-    }
-    .stat-label {
-      font-size: 12.5px;
-      font-weight: 600;
-      color: var(--text-muted);
-      margin-bottom: 8px;
-    }
-    .stat-value {
-      font-size: 30px;
-      font-weight: 700;
-      color: var(--text-primary);
-    }
-    .panel {
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      border-radius: 14px;
-      padding: 20px 22px;
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
-    }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      margin-top: 12px;
-      font-size: 13px;
-      background: var(--bg-page);
-      border-radius: 10px;
-      overflow: hidden;
-    }
-    th, td {
-      text-align: left;
-      padding: 12px 14px;
-      border-bottom: 1px solid var(--border-subtle);
-    }
-    th {
-      color: var(--text-secondary);
-      background: var(--bg-muted);
-      font-weight: 600;
-    }
-    @media (max-width: 900px) {
-      .stats-grid { grid-template-columns: 1fr 1fr; }
-    }
+    .header h2 { margin: 0; font-size: 20px; font-weight: 700; color: var(--text-primary); }
+    .nav-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+    .btn-dark { background: var(--btn-dark); color: #FFFFFF; border: 1px solid var(--btn-dark); padding: 9px 15px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 13px; }
+    .btn-outline { background: var(--bg-page); color: var(--text-primary); border: 1px solid var(--border-strong); padding: 9px 15px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 13px; }
+    .stats-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; margin-bottom: 24px; }
+    .stat-card { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px; padding: 20px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03); }
+    .stat-label { font-size: 12.5px; font-weight: 600; color: var(--text-muted); margin-bottom: 8px; }
+    .stat-value { font-size: 30px; font-weight: 700; color: var(--text-primary); }
+    .panel { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px; padding: 20px 22px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03); }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; background: var(--bg-page); border-radius: 10px; overflow: hidden; }
+    th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--border-subtle); }
+    th { color: var(--text-secondary); background: var(--bg-muted); font-weight: 600; }
+    @media (max-width: 900px) { .stats-grid { grid-template-columns: 1fr 1fr; } }
   </style>
 </head>
 <body>
