@@ -3,6 +3,8 @@ import html
 import json
 import os
 import re
+import urllib.parse
+import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,7 @@ JOBS_JSON_FILE = DATA_DIR / "upwork_jobs.json"
 FILTERS_FILE = DATA_DIR / "filters.json"
 EXAMPLES_FILE = APP_DIR / "proposal_examples.json"
 BATCH_FILE = DATA_DIR / "current_batch.json"
+SUBSCRIBERS_FILE = DATA_DIR / "alert_subscribers.json"
 
 GEMINI_MODEL_ID = "gemini-3.5-flash-lite"
 
@@ -96,6 +99,7 @@ EXCEL_HEADERS = [
     "prospect_reason",
     "proposal_draft",
     "client_expectation_summary",
+    "alert_sent",
 ]
 
 
@@ -114,6 +118,144 @@ def after_request_cors(response):
     if request.path.startswith("/api/"):
         return _add_cors_headers(response)
     return response
+
+
+# --- Alert Subscribers Storage & Dispatch (WhatsApp CallMeBot + Telegram Bot) ---
+
+def load_subscribers() -> list[dict[str, Any]]:
+    if not SUBSCRIBERS_FILE.exists():
+        return []
+    try:
+        with SUBSCRIBERS_FILE.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            cleaned: list[dict[str, Any]] = []
+            for item in data:
+                if isinstance(item, dict) and item.get("target"):
+                    cleaned.append({
+                        "id": str(item.get("id") or hashlib.md5(str(item.get("target")).encode("utf-8")).hexdigest()[:10]),
+                        "name": str(item.get("name") or "Team Member").strip(),
+                        "channel": str(item.get("channel") or "whatsapp").strip().lower(),
+                        "target": str(item.get("target") or "").strip(),
+                        "credential": str(item.get("credential") or "").strip(),
+                        "active": bool(item.get("active", True)),
+                    })
+            return cleaned
+    except (json.JSONDecodeError, OSError):
+        pass
+    return []
+
+
+def save_subscribers(subscribers: list[dict[str, Any]]) -> None:
+    with SUBSCRIBERS_FILE.open("w", encoding="utf-8") as f:
+        json.dump(subscribers, f, indent=2, ensure_ascii=False)
+
+
+def _send_single_whatsapp(phone: str, apikey: str, message: str) -> tuple[bool, str]:
+    clean_phone = re.sub(r"[^0-9+]", "", phone or "")
+    effective_key = (apikey or os.environ.get("WHATSAPP_APIKEY") or "").strip()
+    if not clean_phone or not effective_key:
+        return False, "Missing WhatsApp phone or CallMeBot API key."
+    encoded_msg = urllib.parse.quote(message[:1000])
+    url = (
+        f"https://api.callmebot.com/whatsapp.php"
+        f"?phone={urllib.parse.quote(clean_phone)}&text={encoded_msg}&apikey={urllib.parse.quote(effective_key)}"
+    )
+    try:
+        with urllib.request.urlopen(url, timeout=12) as resp:
+            body = resp.read().decode("utf-8", errors="ignore")
+        return True, body[:120] or "Sent"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _send_single_telegram(chat_id: str, bot_token: str, message: str) -> tuple[bool, str]:
+    clean_chat = (chat_id or "").strip()
+    effective_token = (bot_token or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    if not clean_chat or not effective_token:
+        return False, "Missing Telegram Chat ID or Bot Token."
+    api_url = f"https://api.telegram.org/bot{effective_token}/sendMessage"
+    payload = urllib.parse.urlencode({
+        "chat_id": clean_chat,
+        "text": message[:3500],
+        "disable_web_page_preview": "true",
+    }).encode("utf-8")
+    req = urllib.request.Request(api_url, data=payload, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            resp.read()
+        return True, "Sent"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def broadcast_alert_message(message: str) -> tuple[int, int]:
+    subscribers = [s for s in load_subscribers() if s.get("active", True)]
+    env_phone = (os.environ.get("WHATSAPP_PHONE") or "").strip()
+    env_key = (os.environ.get("WHATSAPP_APIKEY") or "").strip()
+    if env_phone and env_key and not any(s.get("target") == env_phone for s in subscribers):
+        subscribers.append({
+            "id": "env-default",
+            "name": "Env Default",
+            "channel": "whatsapp",
+            "target": env_phone,
+            "credential": env_key,
+            "active": True,
+        })
+
+    sent_ok = 0
+    sent_fail = 0
+    for sub in subscribers:
+        ch = sub.get("channel", "whatsapp")
+        if ch == "telegram":
+            ok, _ = _send_single_telegram(sub.get("target", ""), sub.get("credential", ""), message)
+        else:
+            ok, _ = _send_single_whatsapp(sub.get("target", ""), sub.get("credential", ""), message)
+        if ok:
+            sent_ok += 1
+        else:
+            sent_fail += 1
+    return sent_ok, sent_fail
+
+
+def notify_prospective_jobs(all_jobs: list[dict[str, Any]], target_ids: set[str] | None = None) -> tuple[list[dict[str, Any]], int]:
+    active_subs = [s for s in load_subscribers() if s.get("active", True)]
+    has_env = bool((os.environ.get("WHATSAPP_PHONE") or "").strip() and (os.environ.get("WHATSAPP_APIKEY") or "").strip())
+    if not active_subs and not has_env:
+        return all_jobs, 0
+
+    alerts_sent_count = 0
+    updated_jobs: list[dict[str, Any]] = []
+    for job in all_jobs:
+        item = dict(job)
+        jid = str(item.get("id"))
+        in_scope = (target_ids is None) or (jid in target_ids)
+        is_high = (item.get("prospect_tier") == "high_prospect") or ((_parse_int(item.get("prospect_score")) or 0) >= 60)
+        already_alerted = _parse_bool(item.get("alert_sent"))
+        is_disregarded = _parse_bool(item.get("disregarded"))
+
+        if in_scope and is_high and not already_alerted and not is_disregarded:
+            rate_part = (
+                f"${item.get('hourly_rate')}/hr"
+                if item.get("hourly_rate") is not None
+                else (f"${item.get('budget')} Fixed" if item.get("budget") is not None else "Rate N/A")
+            )
+            msg = (
+                f"New High-Prospect Upwork Job (Fit: {item.get('prospect_score')}/100)\n"
+                f"Title: {item.get('title')}\n"
+                f"Budget: {rate_part} | Client Spend: ${_parse_spend_usd(item.get('client_spend')):,.0f}\n"
+                f"Country: {item.get('client_country') or 'Not specified'} | Proposals: {item.get('proposals') or 'N/A'}\n"
+                f"Link: {item.get('job_url') or 'https://www.upwork.com/nx/search/jobs/'}"
+            )
+            ok_cnt, _ = broadcast_alert_message(msg)
+            if ok_cnt > 0:
+                item["alert_sent"] = True
+                alerts_sent_count += 1
+        updated_jobs.append(item)
+
+    if alerts_sent_count > 0:
+        save_jobs(updated_jobs)
+    return updated_jobs, alerts_sent_count
 
 
 class _AnchorExtractor(HTMLParser):
@@ -699,6 +841,7 @@ def _normalize_job_record(raw: dict[str, Any], idx: int = 0) -> dict[str, Any]:
         "prospect_reason": str(raw.get("prospect_reason") or "").strip(),
         "proposal_draft": str(raw.get("proposal_draft") or "").strip(),
         "client_expectation_summary": str(raw.get("client_expectation_summary") or "").strip(),
+        "alert_sent": _parse_bool(raw.get("alert_sent")),
     }
     normalized["avg_hourly_rate"] = str(raw.get("avg_hourly_rate") or "").strip() or _compute_avg_hourly_rate(normalized)
     return normalized
@@ -779,6 +922,7 @@ def save_jobs(jobs: list[dict[str, Any]]) -> None:
             job.get("prospect_reason", ""),
             job.get("proposal_draft", ""),
             job.get("client_expectation_summary", ""),
+            "TRUE" if job.get("alert_sent") else "FALSE",
         ]
         ws.append(row_values)
 
@@ -1370,7 +1514,11 @@ def score_jobs_with_gemini(
                     updated.append(item)
 
                 save_jobs(updated)
-                return updated, f"Gemini scored {len(score_map)} job(s) using {len(accepted_jobs)} accepted reference job(s)."
+                updated, alerted = notify_prospective_jobs(updated, target_ids=target_ids)
+                msg = f"Gemini scored {len(score_map)} job(s) using {len(accepted_jobs)} accepted reference job(s)."
+                if alerted > 0:
+                    msg += f" Sent {alerted} high-prospect alert(s)."
+                return updated, msg
         except Exception as exc:
             fallback_msg = f"Gemini scoring fallback used ({exc})."
         else:
@@ -1390,6 +1538,9 @@ def score_jobs_with_gemini(
             item["prospect_reason"] = reason
         updated_fallback.append(item)
     save_jobs(updated_fallback)
+    updated_fallback, alerted = notify_prospective_jobs(updated_fallback, target_ids=target_ids)
+    if alerted > 0:
+        fallback_msg += f" Sent {alerted} high-prospect alert(s)."
     return updated_fallback, fallback_msg
 
 
@@ -1515,7 +1666,10 @@ def api_sync_jobs():
         save_batch_ids(batch_ids)
         batch_cnt = len(batch_ids)
     else:
-        batch_cnt, _ = replace_active_batch_jobs(bulk_text, bulk_html=bulk_html)
+        batch_cnt, batch_ids = replace_active_batch_jobs(bulk_text, bulk_html=bulk_html)
+
+    if batch_ids:
+        score_jobs_with_gemini(load_jobs(), target_ids=set(batch_ids))
 
     cfg = load_filters()
     all_jobs = load_jobs()
@@ -1743,7 +1897,7 @@ FEED_TEMPLATE = """
       padding: 8px 14px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 13px; cursor: pointer;
     }
     .btn-nav-dark:hover { background: var(--btn-dark-hover); }
-    .layout { display: grid; grid-template-columns: 336px minmax(0, 1fr); gap: 24px; align-items: start; }
+    .layout { display: grid; grid-template-columns: 350px minmax(0, 1fr); gap: 24px; align-items: start; }
     .panel {
       background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px;
       padding: 20px; margin-bottom: 18px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
@@ -1758,7 +1912,7 @@ FEED_TEMPLATE = """
       color: var(--text-primary); border-radius: 8px; font-size: 13px;
     }
     .rich-paste-box {
-      min-height: 128px; max-height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; cursor: text;
+      min-height: 120px; max-height: 210px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; cursor: text;
     }
     .rich-paste-box:empty::before { content: attr(data-placeholder); color: var(--text-muted); pointer-events: none; }
     .btn-dark-full {
@@ -1776,6 +1930,15 @@ FEED_TEMPLATE = """
       border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 12.5px; text-decoration: none; display: inline-flex; align-items: center;
     }
     .btn-outline:hover { background: var(--bg-muted); border-color: var(--text-secondary); }
+    .btn-mini {
+      background: var(--bg-page); color: var(--text-primary); border: 1px solid var(--border-strong); padding: 4px 8px;
+      border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 11px;
+    }
+    .btn-mini:hover { background: var(--bg-muted); }
+    .btn-mini-danger {
+      background: var(--accent-rose-bg); color: var(--accent-rose-text); border: 1px solid var(--accent-rose-border);
+      padding: 4px 8px; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 11px;
+    }
     .btn-accept-active {
       background: var(--accent-sage-bg); color: var(--accent-sage-text); border: 1px solid var(--accent-sage-border);
       padding: 8px 12px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 12.5px;
@@ -1788,6 +1951,14 @@ FEED_TEMPLATE = """
       background: var(--bg-page); color: var(--text-secondary); border: 1px solid var(--border-subtle); padding: 8px 12px;
       border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 12.5px; width: 100%; margin-top: 8px;
     }
+    .sub-list { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .sub-item {
+      background: var(--bg-page); border: 1px solid var(--border-subtle); border-radius: 8px;
+      padding: 9px 10px; font-size: 12px;
+    }
+    .sub-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-weight: 700; }
+    .sub-meta { color: var(--text-muted); font-size: 11px; margin: 2px 0 6px; word-break: break-all; }
+    .sub-actions { display: flex; gap: 6px; flex-wrap: wrap; }
     .top-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 14px 18px; }
     .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
     .tab-link {
@@ -1859,7 +2030,7 @@ FEED_TEMPLATE = """
           <h2>Upwork Filtered Job Feed</h2>
           <span class="badge">Clean Workspace</span>
         </div>
-        <p class="header-subtitle">Filter bulk-pasted listings, review work scope, track accepted/disregarded jobs, and draft Gemini proposals.</p>
+        <p class="header-subtitle">Filter listings, review work scope, send WhatsApp/Telegram alerts for high-prospect jobs, and draft Gemini proposals.</p>
       </div>
       <div class="nav-actions">
         <a class="btn-nav" href="{{ url_for('dashboard_page') }}">Dashboard</a>
@@ -1954,6 +2125,71 @@ FEED_TEMPLATE = """
             <div class="status">{{ bulk_msg }}</div>
           {% endif %}
         </form>
+
+        <div class="panel">
+          <h3>3. Team WhatsApp / Telegram Alerts</h3>
+          <form method="post" action="{{ url_for('add_subscriber_route') }}">
+            <input type="hidden" name="tab" value="{{ active_tab }}" />
+            <div class="field">
+              <label for="sub_name">Team Member Name</label>
+              <input id="sub_name" name="name" type="text" placeholder="e.g. Kailash / Designer 1" required />
+            </div>
+            <div class="field">
+              <label for="sub_channel">Alert Channel</label>
+              <select id="sub_channel" name="channel">
+                <option value="whatsapp">WhatsApp (CallMeBot Free)</option>
+                <option value="telegram">Telegram Bot (Free)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="sub_target">Mobile Number (+91...) or Telegram Chat ID</label>
+              <input id="sub_target" name="target" type="text" placeholder="+919876543210 or 123456789" required />
+            </div>
+            <div class="field">
+              <label for="sub_cred">CallMeBot API Key or Telegram Bot Token</label>
+              <input id="sub_cred" name="credential" type="text" placeholder="Paste API key or Bot token..." />
+              <div class="hint">Free setup: Message CallMeBot on WhatsApp for an API key, or use @BotFather on Telegram.</div>
+            </div>
+            <button class="btn-dark-full" type="submit">+ Add Mobile / Alert Recipient</button>
+          </form>
+
+          {% if alert_msg %}
+            <div class="status">{{ alert_msg }}</div>
+          {% endif %}
+
+          {% if subscribers %}
+            <div class="sub-list">
+              {% for sub in subscribers %}
+                <div class="sub-item">
+                  <div class="sub-top">
+                    <span>{{ sub.name }} ({{ 'WhatsApp' if sub.channel == 'whatsapp' else 'Telegram' }})</span>
+                    <span class="badge">{{ 'Active' if sub.active else 'Paused' }}</span>
+                  </div>
+                  <div class="sub-meta">{{ sub.target }}</div>
+                  <div class="sub-actions">
+                    <form method="post" action="{{ url_for('test_subscriber_route') }}" style="margin:0;">
+                      <input type="hidden" name="sub_id" value="{{ sub.id }}" />
+                      <input type="hidden" name="tab" value="{{ active_tab }}" />
+                      <button class="btn-mini" type="submit">Test Alert</button>
+                    </form>
+                    <form method="post" action="{{ url_for('toggle_subscriber_route') }}" style="margin:0;">
+                      <input type="hidden" name="sub_id" value="{{ sub.id }}" />
+                      <input type="hidden" name="tab" value="{{ active_tab }}" />
+                      <button class="btn-mini" type="submit">{{ 'Pause' if sub.active else 'Enable' }}</button>
+                    </form>
+                    <form method="post" action="{{ url_for('delete_subscriber_route') }}" style="margin:0;">
+                      <input type="hidden" name="sub_id" value="{{ sub.id }}" />
+                      <input type="hidden" name="tab" value="{{ active_tab }}" />
+                      <button class="btn-mini-danger" type="submit">Remove</button>
+                    </form>
+                  </div>
+                </div>
+              {% endfor %}
+            </div>
+          {% else %}
+            <div class="hint" style="margin-top:10px;">No mobile numbers or Telegram IDs added yet.</div>
+          {% endif %}
+        </div>
       </div>
 
       <div>
@@ -2294,6 +2530,7 @@ def _render_feed(
     active_tab: str = "all",
     saved_msg: str = "",
     bulk_msg: str = "",
+    alert_msg: str = "",
     error_msg: str = "",
     ai_msg: str = "",
     generated_job_id: str | None = None,
@@ -2306,6 +2543,7 @@ def _render_feed(
 
     cfg = load_filters()
     all_jobs = load_jobs()
+    subscribers = load_subscribers()
     batch_jobs = get_active_batch_jobs(all_jobs)
     filtered_all = filter_and_sort_jobs(batch_jobs, cfg)
 
@@ -2340,6 +2578,7 @@ def _render_feed(
         FEED_TEMPLATE,
         cfg=cfg,
         jobs=displayed_jobs,
+        subscribers=subscribers,
         current_batch_count=len(batch_jobs),
         all_filtered_count=len(active_filtered_jobs),
         high_count=len(high_jobs),
@@ -2351,6 +2590,7 @@ def _render_feed(
         active_tab=active_tab,
         saved_msg=saved_msg,
         bulk_msg=bulk_msg,
+        alert_msg=alert_msg,
         error_msg=error_msg,
         ai_msg=ai_msg,
         api_key_set=api_key_set,
@@ -2367,9 +2607,95 @@ def index():
     saved_msg = "Filters & sort order saved." if request.args.get("saved") == "1" else ""
     batch_cnt = request.args.get("batch_cnt")
     bulk_msg = f"Loaded {batch_cnt} job(s) from your current paste (previous jobs hidden from feed)." if batch_cnt is not None else ""
+    alert_msg = request.args.get("alert_msg") or ""
     error_msg = request.args.get("error") or ""
     ai_msg = request.args.get("ai_msg") or ""
-    return _render_feed(active_tab=tab, saved_msg=saved_msg, bulk_msg=bulk_msg, error_msg=error_msg, ai_msg=ai_msg)
+    return _render_feed(
+        active_tab=tab,
+        saved_msg=saved_msg,
+        bulk_msg=bulk_msg,
+        alert_msg=alert_msg,
+        error_msg=error_msg,
+        ai_msg=ai_msg,
+    )
+
+
+@app.route("/subscribers/add", methods=["POST"])
+def add_subscriber_route():
+    tab = (request.form.get("tab") or "all").strip().lower()
+    name = (request.form.get("name") or "Team Member").strip()
+    channel = (request.form.get("channel") or "whatsapp").strip().lower()
+    if channel not in {"whatsapp", "telegram"}:
+        channel = "whatsapp"
+    target = (request.form.get("target") or "").strip()
+    credential = (request.form.get("credential") or "").strip()
+
+    if not target:
+        return redirect(url_for("index", tab=tab, error="Please enter a mobile number (+91...) or Telegram Chat ID."))
+
+    subs = load_subscribers()
+    existing = next((s for s in subs if s.get("target") == target and s.get("channel") == channel), None)
+    if existing:
+        existing["name"] = name
+        if credential:
+            existing["credential"] = credential
+        existing["active"] = True
+        msg = f"Updated {name} ({target}) in alert list."
+    else:
+        sub_id = hashlib.md5(f"{channel}:{target}".encode("utf-8")).hexdigest()[:10]
+        subs.append({
+            "id": sub_id,
+            "name": name,
+            "channel": channel,
+            "target": target,
+            "credential": credential,
+            "active": True,
+        })
+        msg = f"Added {name} ({target}) to alert list."
+
+    save_subscribers(subs)
+    return redirect(url_for("index", tab=tab, alert_msg=msg))
+
+
+@app.route("/subscribers/toggle", methods=["POST"])
+def toggle_subscriber_route():
+    tab = (request.form.get("tab") or "all").strip().lower()
+    sub_id = (request.form.get("sub_id") or "").strip()
+    subs = load_subscribers()
+    for s in subs:
+        if s.get("id") == sub_id:
+            s["active"] = not bool(s.get("active", True))
+            break
+    save_subscribers(subs)
+    return redirect(url_for("index", tab=tab, alert_msg="Updated recipient alert status."))
+
+
+@app.route("/subscribers/delete", methods=["POST"])
+def delete_subscriber_route():
+    tab = (request.form.get("tab") or "all").strip().lower()
+    sub_id = (request.form.get("sub_id") or "").strip()
+    subs = [s for s in load_subscribers() if s.get("id") != sub_id]
+    save_subscribers(subs)
+    return redirect(url_for("index", tab=tab, alert_msg="Removed recipient from alert list."))
+
+
+@app.route("/subscribers/test", methods=["POST"])
+def test_subscriber_route():
+    tab = (request.form.get("tab") or "all").strip().lower()
+    sub_id = (request.form.get("sub_id") or "").strip()
+    sub = next((s for s in load_subscribers() if s.get("id") == sub_id), None)
+    if not sub:
+        return redirect(url_for("index", tab=tab, error="Alert recipient not found."))
+
+    test_text = f"Test alert for {sub.get('name')}: Upwork Job Filter notifications are active!"
+    if sub.get("channel") == "telegram":
+        ok, info = _send_single_telegram(sub.get("target", ""), sub.get("credential", ""), test_text)
+    else:
+        ok, info = _send_single_whatsapp(sub.get("target", ""), sub.get("credential", ""), test_text)
+
+    if ok:
+        return redirect(url_for("index", tab=tab, alert_msg=f"Test alert sent to {sub.get('name')} ({sub.get('target')})."))
+    return redirect(url_for("index", tab=tab, error=f"Alert failed for {sub.get('name')}: {info}"))
 
 
 @app.route("/dashboard", methods=["GET"])
@@ -2427,20 +2753,19 @@ def bulk_paste_route():
     bulk_text = request.form.get("bulk_text", "")
     bulk_html = request.form.get("bulk_html", "")
     batch_cnt, batch_ids = replace_active_batch_jobs(bulk_text, bulk_html=bulk_html)
+    ai_msg = ""
     if batch_ids:
         all_jobs = load_jobs()
         batch_set = set(batch_ids)
-        changed = False
         for job in all_jobs:
             if str(job.get("id")) in batch_set:
                 job["summary"] = _build_bullet_summary_fallback(
                     str(job.get("title") or ""),
                     str(job.get("description") or ""),
                 )
-                changed = True
-        if changed:
-            save_jobs(all_jobs)
-    return redirect(url_for("index", batch_cnt=str(batch_cnt)))
+        save_jobs(all_jobs)
+        _, ai_msg = score_jobs_with_gemini(load_jobs(), target_ids=batch_set)
+    return redirect(url_for("index", batch_cnt=str(batch_cnt), ai_msg=ai_msg))
 
 
 @app.route("/accept-job", methods=["POST"])
