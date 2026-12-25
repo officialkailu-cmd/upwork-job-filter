@@ -38,13 +38,13 @@ GEMINI_MODEL_ID = "gemini-3.5-flash-lite"
 CATEGORY_PRESETS: dict[str, dict[str, str]] = {
     "presentation": {
         "label": "Presentation Design",
-        "include_keywords": "presentation, powerpoint, ppt, pitch deck, keynote, google slides, slide deck",
-        "exclude_words": "",
-        "min_hourly_rate": "",
+        "include_keywords": "presentation, powerpoint, ppt, pptx, pitch deck, keynote, google slides, slide deck, deck design",
+        "exclude_words": "cheap, low budget, $5, $10, $15, data entry only, copy paste",
+        "min_hourly_rate": "30",
         "max_hourly_rate": "",
-        "min_budget": "",
+        "min_budget": "150",
         "max_budget": "",
-        "min_client_spend": "",
+        "min_client_spend": "500",
         "client_locations": "",
         "min_connects": "",
         "max_connects": "",
@@ -52,13 +52,13 @@ CATEGORY_PRESETS: dict[str, dict[str, str]] = {
     },
     "graphic": {
         "label": "Graphic Design",
-        "include_keywords": "graphic design, logo, brand identity, branding, social media, banner, flyer, poster, packaging, canva, illustrator, photoshop, figma",
-        "exclude_words": "",
-        "min_hourly_rate": "",
+        "include_keywords": "logo design, brand identity, branding, visual identity, graphic design, packaging, banner, brochure, poster, illustrator, photoshop, figma",
+        "exclude_words": "cheap, low budget, $5, $10, $20, $50, data entry, copy paste",
+        "min_hourly_rate": "35",
         "max_hourly_rate": "",
-        "min_budget": "",
+        "min_budget": "400",
         "max_budget": "",
-        "min_client_spend": "",
+        "min_client_spend": "500",
         "client_locations": "",
         "min_connects": "",
         "max_connects": "",
@@ -66,13 +66,13 @@ CATEGORY_PRESETS: dict[str, dict[str, str]] = {
     },
     "word": {
         "label": "Word Document Design",
-        "include_keywords": "word document, microsoft word, ms word, word template, docx, document design, report design, proposal design, formatting",
-        "exclude_words": "",
-        "min_hourly_rate": "",
+        "include_keywords": "word document, microsoft word, ms word, word template, docx, document design, report design, proposal design, formatting, layout",
+        "exclude_words": "cheap, low budget, $5, $10, data entry only, copy paste",
+        "min_hourly_rate": "25",
         "max_hourly_rate": "",
-        "min_budget": "",
+        "min_budget": "120",
         "max_budget": "",
-        "min_client_spend": "",
+        "min_client_spend": "250",
         "client_locations": "",
         "min_connects": "",
         "max_connects": "",
@@ -85,12 +85,12 @@ DEFAULT_CATEGORY = "presentation"
 EMPTY_FILTERS: dict[str, str] = {
     "active_category": DEFAULT_CATEGORY,
     "include_keywords": CATEGORY_PRESETS[DEFAULT_CATEGORY]["include_keywords"],
-    "exclude_words": "",
-    "min_hourly_rate": "",
+    "exclude_words": CATEGORY_PRESETS[DEFAULT_CATEGORY]["exclude_words"],
+    "min_hourly_rate": CATEGORY_PRESETS[DEFAULT_CATEGORY]["min_hourly_rate"],
     "max_hourly_rate": "",
-    "min_budget": "",
+    "min_budget": CATEGORY_PRESETS[DEFAULT_CATEGORY]["min_budget"],
     "max_budget": "",
-    "min_client_spend": "",
+    "min_client_spend": CATEGORY_PRESETS[DEFAULT_CATEGORY]["min_client_spend"],
     "client_locations": "",
     "min_connects": "",
     "max_connects": "",
@@ -583,21 +583,19 @@ def filter_and_sort_jobs(jobs: list[dict[str, Any]], cfg: dict[str, str]) -> lis
         is_fixed = budget_val is not None and not is_hourly
 
         if is_hourly and (min_rate is not None or max_rate is not None):
-            if hourly_val is None:
-                continue
-            if min_rate is not None and hourly_val < min_rate:
-                continue
-            if max_rate is not None and hourly_val > max_rate:
-                continue
+            if hourly_val is not None:
+                if min_rate is not None and hourly_val < min_rate:
+                    continue
+                if max_rate is not None and hourly_val > max_rate:
+                    continue
         elif is_fixed and (min_budget is not None or max_budget is not None):
-            if budget_val is None:
-                continue
-            if min_budget is not None and budget_val < min_budget:
-                continue
-            if max_budget is not None and budget_val > max_budget:
-                continue
+            if budget_val is not None:
+                if min_budget is not None and budget_val < min_budget:
+                    continue
+                if max_budget is not None and budget_val > max_budget:
+                    continue
 
-        if min_spend is not None and norm["client_spend"] < min_spend:
+        if min_spend is not None and norm["client_spend"] > 0 and norm["client_spend"] < min_spend:
             continue
 
         loc_hay = f"{norm['location']} {norm['client_country']}".lower()
@@ -856,13 +854,45 @@ def generate_proposal_text(job: dict[str, Any], category_label: str = "") -> str
     return (response.text or "").strip()
 
 
-# --- JSON API Routes ---
+# --- JSON API Routes (Web UI + Chrome Extension) ---
 
 @app.route("/api/health", methods=["GET", "OPTIONS"])
 def api_health():
     if request.method == "OPTIONS":
         return _add_cors_headers(app.make_response(("", 204)))
     return jsonify({"ok": True, "service": "upwork-job-filter", "model": GEMINI_MODEL_ID})
+
+
+@app.route("/api/feed", methods=["GET", "OPTIONS"])
+def api_feed():
+    if request.method == "OPTIONS":
+        return _add_cors_headers(app.make_response(("", 204)))
+    cfg = load_filters()
+    all_jobs = load_jobs()
+    batch_jobs = get_active_batch_jobs(all_jobs)
+    filtered = filter_and_sort_jobs(batch_jobs, cfg)
+    return jsonify({
+        "ok": True,
+        "filters": cfg,
+        "counts": {
+            "batch": len(batch_jobs),
+            "all": len(filtered),
+        },
+        "jobs": filtered,
+    })
+
+
+@app.route("/api/filters", methods=["POST", "OPTIONS"])
+def api_save_filters():
+    if request.method == "OPTIONS":
+        return _add_cors_headers(app.make_response(("", 204)))
+    data = request.get_json(silent=True) or {}
+    current = load_filters()
+    for k in EMPTY_FILTERS:
+        if k in data:
+            current[k] = _stringify_value(data.get(k))
+    cfg = save_filters(current)
+    return jsonify({"ok": True, "filters": cfg})
 
 
 @app.route("/api/select-category", methods=["POST", "OPTIONS"])
@@ -976,7 +1006,7 @@ HOME_TEMPLATE = """
       padding: 8px 14px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 13px;
     }
     .btn-nav:hover { background: var(--bg-muted); }
-    .layout { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 22px; align-items: start; }
+    .layout { display: grid; grid-template-columns: 325px minmax(0, 1fr); gap: 22px; align-items: start; }
     .panel {
       background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px;
       padding: 18px; margin-bottom: 18px;
@@ -1008,6 +1038,11 @@ HOME_TEMPLATE = """
       border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px; width: 100%;
     }
     .btn-dark-full:hover { background: var(--btn-dark-hover); }
+    .btn-outline-full {
+      background: var(--bg-page); color: var(--text-primary); border: 1px solid var(--border-strong); padding: 8px 12px;
+      border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 12.5px; width: 100%; margin-top: 8px;
+    }
+    .btn-outline-full:hover { background: var(--bg-muted); }
     .btn-dark {
       background: var(--btn-dark); color: #FFFFFF; border: 1px solid var(--btn-dark); padding: 7px 12px;
       border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 12px; white-space: nowrap;
@@ -1064,7 +1099,7 @@ HOME_TEMPLATE = """
     <div class="header">
       <div>
         <h2>Upwork Design Studio Filter — {{ active_category_label }}</h2>
-        <p>Select a category on the left to load its filters, paste Upwork jobs, and generate proposals row by row.</p>
+        <p>Select a category on the left to load budget-tuned filters, paste Upwork jobs, and generate proposals row by row.</p>
       </div>
       <div>
         <a class="btn-nav" href="{{ url_for('download_excel_route') }}">Download Excel</a>
@@ -1143,7 +1178,8 @@ HOME_TEMPLATE = """
           </div>
 
           <input type="hidden" name="sort_by" value="{{ cfg.sort_by }}" />
-          <button class="btn-dark-full" type="submit">Update {{ active_category_label }} Filters</button>
+          <button class="btn-dark-full" type="submit" name="overwrite_action" value="1">Overwrite Filters</button>
+          <button class="btn-outline-full" type="submit" name="reset_preset" value="1">Reset to Default {{ active_category_label }} Preset</button>
           {% if saved_msg %}
             <div class="status">{{ saved_msg }}</div>
           {% endif %}
@@ -1240,7 +1276,7 @@ HOME_TEMPLATE = """
               {% else %}
                 <tr>
                   <td colspan="4" style="text-align:center; padding:24px; color:var(--text-muted);">
-                    No jobs match <strong>{{ active_category_label }}</strong> in the current paste. Select another category on the left or paste Upwork jobs in Step 2.
+                    No jobs match <strong>{{ active_category_label }}</strong> with current filters. Click <strong>Overwrite Filters</strong> to adjust or select another category on the left.
                   </td>
                 </tr>
               {% endfor %}
@@ -1319,8 +1355,12 @@ def index():
     category_msg = ""
     if cat_key in CATEGORY_PRESETS:
         apply_category_preset(cat_key)
-        category_msg = f"Switched to {CATEGORY_PRESETS[cat_key]['label']} and updated filters."
-    saved_msg = "Category filters updated." if request.args.get("saved") == "1" else ""
+        category_msg = f"Switched to {CATEGORY_PRESETS[cat_key]['label']} with budget filters applied."
+    saved_msg = ""
+    if request.args.get("saved") == "1":
+        saved_msg = "Filters overwritten and applied."
+    elif request.args.get("saved") == "reset":
+        saved_msg = "Reset to category default filters."
     batch_cnt = request.args.get("batch_cnt")
     bulk_msg = f"Loaded {batch_cnt} job(s) from paste." if batch_cnt is not None else ""
     error_msg = request.args.get("error") or ""
@@ -1336,15 +1376,23 @@ def index():
 def select_category_route():
     cat = (request.form.get("category") or DEFAULT_CATEGORY).strip().lower()
     cfg = apply_category_preset(cat)
-    label = CATEGORY_PRESETS.get(cfg["active_category"], {}).get("label", "Category")
-    return redirect(url_for("index", cat=cfg["active_category"], saved="0"))
+    return redirect(url_for("index", cat=cfg["active_category"]))
 
 
 @app.route("/save-filters", methods=["POST"])
 def save_filters_route():
     current = load_filters()
+    active_cat = (request.form.get("active_category") or current.get("active_category") or DEFAULT_CATEGORY).strip().lower()
+    if active_cat not in CATEGORY_PRESETS:
+        active_cat = DEFAULT_CATEGORY
+
+    if request.form.get("reset_preset") == "1":
+        apply_category_preset(active_cat)
+        return redirect(url_for("index", saved="reset"))
+
+    current["active_category"] = active_cat
     for key in EMPTY_FILTERS:
-        if key in request.form:
+        if key != "active_category" and key in request.form:
             current[key] = request.form.get(key, "")
     save_filters(current)
     return redirect(url_for("index", saved="1"))
