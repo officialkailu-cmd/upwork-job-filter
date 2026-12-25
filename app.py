@@ -1,12 +1,15 @@
 import hashlib
 import html
+import io
 import json
 import os
 import re
+import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urljoin
+from urllib.request import Request, urlopen
 
 from flask import Flask, jsonify, redirect, render_template_string, request, send_file, url_for
 
@@ -40,7 +43,7 @@ CATEGORY_PRESETS: dict[str, dict[str, str]] = {
         "label": "Presentation Design",
         "include_keywords": "presentation, powerpoint, ppt, pptx, pitch deck, keynote, google slides, slide deck, deck design",
         "exclude_words": "cheap, low budget, $5, $10, $15, data entry only, copy paste",
-        "min_hourly_rate": "30",
+        "min_hourly_rate": "8",
         "max_hourly_rate": "",
         "min_budget": "150",
         "max_budget": "",
@@ -54,7 +57,7 @@ CATEGORY_PRESETS: dict[str, dict[str, str]] = {
         "label": "Graphic Design",
         "include_keywords": "logo design, brand identity, branding, visual identity, graphic design, packaging, banner, brochure, poster, illustrator, photoshop, figma",
         "exclude_words": "cheap, low budget, $5, $10, $20, $50, data entry, copy paste",
-        "min_hourly_rate": "35",
+        "min_hourly_rate": "8",
         "max_hourly_rate": "",
         "min_budget": "400",
         "max_budget": "",
@@ -68,7 +71,7 @@ CATEGORY_PRESETS: dict[str, dict[str, str]] = {
         "label": "Word Document Design",
         "include_keywords": "word document, microsoft word, ms word, word template, docx, document design, report design, proposal design, formatting, layout",
         "exclude_words": "cheap, low budget, $5, $10, data entry only, copy paste",
-        "min_hourly_rate": "25",
+        "min_hourly_rate": "8",
         "max_hourly_rate": "",
         "min_budget": "120",
         "max_budget": "",
@@ -110,10 +113,13 @@ EXCEL_HEADERS = [
     "title",
     "description",
     "budget_display",
+    "weekly_hours",
+    "attachments",
     "job_url",
     "job_type",
     "budget",
     "hourly_rate",
+    "hourly_rate_max",
     "client_spend",
     "proposals",
     "location",
@@ -141,10 +147,11 @@ def after_request_cors(response):
     return response
 
 
-class _AnchorExtractor(HTMLParser):
+class _LinkAndTextParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
-        self.links: list[dict[str, str]] = []
+        self.job_links: list[dict[str, str]] = []
+        self.all_links: list[dict[str, str]] = []
         self._current_href: str | None = None
         self._text_parts: list[str] = []
 
@@ -169,29 +176,35 @@ class _AnchorExtractor(HTMLParser):
             href = self._current_href
             if href.startswith("/"):
                 href = f"https://www.upwork.com{href}"
+            entry = {"href": href, "text": text}
+            self.all_links.append(entry)
             if "upwork.com" in href.lower() and ("/jobs/" in href.lower() or "~0" in href.lower()):
-                self.links.append({"href": href, "text": text})
+                self.job_links.append(entry)
             self._current_href = None
             self._text_parts = []
 
 
-def _extract_html_job_links(bulk_html: str) -> list[dict[str, str]]:
+def _extract_html_links(bulk_html: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     if not bulk_html or "<a" not in bulk_html.lower():
-        return []
-    parser = _AnchorExtractor()
+        return [], []
+    parser = _LinkAndTextParser()
     try:
         parser.feed(bulk_html)
         parser.close()
     except Exception:
-        return []
-    deduped: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for item in parser.links:
-        href = item.get("href", "").strip()
-        if href and href not in seen:
-            seen.add(href)
-            deduped.append({"href": href, "text": item.get("text", "").strip()})
-    return deduped
+        return [], []
+
+    def _dedup(items: list[dict[str, str]]) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in items:
+            href = item.get("href", "").strip()
+            if href and href not in seen:
+                seen.add(href)
+                out.append({"href": href, "text": item.get("text", "").strip()})
+        return out
+
+    return _dedup(parser.job_links), _dedup(parser.all_links)
 
 
 def _match_url_from_html_links(
@@ -281,14 +294,173 @@ def _stringify_value(val: Any) -> str:
     return str(val).strip()
 
 
-def _format_budget_display(job_type: str, budget: float | None, hourly_rate: float | None) -> str:
-    if hourly_rate is not None:
-        return f"${hourly_rate:g}/hr (Hourly)"
-    if budget is not None:
-        return f"${budget:g} (Fixed)"
-    if job_type == "hourly":
-        return "Hourly (Rate not specified)"
-    return "Not specified"
+def _extract_weekly_hours(text: str) -> str:
+    if not text:
+        return ""
+    m = re.search(
+        r"\b((?:Less\s+than|More\s+than|At\s+least|Up\s+to)\s+\d+\s*(?:hrs?|hours?)\s*/\s*week"
+        r"|(?:Less\s+than|More\s+than|At\s+least|Up\s+to)\s+\d+\s*(?:hrs?|hours?)\s+per\s+week"
+        r"|\d+\s*(?:to|-)\s*\d+\s*(?:hrs?|hours?)\s*(?:/\s*week|per\s+week))\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m:
+        return re.sub(r"\s+", " ", m.group(1)).strip()
+    return ""
+
+
+def _extract_hourly_range(text: str) -> tuple[float | None, float | None]:
+    if not text:
+        return None, None
+
+    # Pattern 1: "$8 to $20" or "$8 - $20/hr" or "$8.00 to $20.00 per hour"
+    range_match = re.search(
+        r"(?:Hourly(?:\s+rate)?\s*[:\-]?\s*)?\$\s*(\d+(?:\.\d+)?)\s*(?:to|-|–|—)\s*\$?\s*(\d+(?:\.\d+)?)(?:\s*(?:/\s*hr|per\s+hour|hourly))?",
+        text,
+        re.IGNORECASE,
+    )
+    if range_match:
+        low_v = _parse_float(range_match.group(1))
+        high_v = _parse_float(range_match.group(2))
+        if low_v is not None and high_v is not None:
+            return (min(low_v, high_v), max(low_v, high_v))
+
+    # Pattern 2: "8 to 20 dollars/hr" or "8 to 20 $/hr"
+    words_range = re.search(
+        r"\b(\d+(?:\.\d+)?)\s*(?:to|-|–|—)\s*(\d+(?:\.\d+)?)\s*(?:dollars?|usd|\$)\s*(?:/\s*hr|per\s+hour|hourly)?",
+        text,
+        re.IGNORECASE,
+    )
+    if words_range:
+        low_v = _parse_float(words_range.group(1))
+        high_v = _parse_float(words_range.group(2))
+        if low_v is not None and high_v is not None:
+            return (min(low_v, high_v), max(low_v, high_v))
+
+    # Pattern 3: Single hourly rate "$15/hr" or "Hourly: $15"
+    single_match = re.search(
+        r"(?:Hourly(?:\s+rate)?\s*[:\-]?\s*\$\s*(\d+(?:\.\d+)?))|(?:\$\s*(\d+(?:\.\d+)?)\s*(?:/\s*hr|per\s+hour))",
+        text,
+        re.IGNORECASE,
+    )
+    if single_match:
+        val = _parse_float(single_match.group(1) or single_match.group(2))
+        if val is not None:
+            return (val, None)
+
+    return (None, None)
+
+
+def _format_budget_display(
+    job_type: str,
+    budget: float | None,
+    hourly_min: float | None,
+    hourly_max: float | None,
+    weekly_hours: str = "",
+) -> str:
+    parts: list[str] = []
+    if weekly_hours:
+        parts.append(weekly_hours)
+
+    if hourly_min is not None and hourly_max is not None:
+        parts.append(f"${hourly_min:g} to ${hourly_max:g}/hr")
+    elif hourly_min is not None:
+        parts.append(f"${hourly_min:g}/hr")
+    elif budget is not None:
+        parts.append(f"${budget:g} Fixed")
+    elif job_type == "hourly":
+        parts.append("Hourly")
+
+    if not parts:
+        return "Not specified"
+    return " • ".join(parts)
+
+
+def _extract_attachments_info(text: str, html_links: list[dict[str, str]] | None = None) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(item: str) -> None:
+        clean = re.sub(r"\s+", " ", (item or "")).strip(" ,;)")
+        if clean and clean.lower() not in seen:
+            seen.add(clean.lower())
+            found.append(clean)
+
+    for link in html_links or []:
+        href = (link.get("href") or "").strip()
+        ltext = (link.get("text") or "").strip()
+        low_href = href.lower()
+        low_text = ltext.lower()
+        if (
+            any(ext in low_href or ext in low_text for ext in (".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx", ".zip", ".fig", ".ai", ".psd"))
+            or any(k in low_href or k in low_text for k in ("attachment", "brief", "deck", "drive.google.com", "docs.google.com", "dropbox.com", "figma.com"))
+        ):
+            _add(f"{ltext or 'Attachment'}: {href}" if href else ltext)
+
+    for m in re.finditer(
+        r"https?://[^\s)\]>]+?\.(?:pdf|docx?|pptx?|xlsx?|zip|fig|ai|psd)(?:\?[^\s)\]>]*)?",
+        text or "",
+        re.IGNORECASE,
+    ):
+        _add(m.group(0))
+
+    for m in re.finditer(
+        r"https?://(?:drive\.google\.com|docs\.google\.com|dropbox\.com|www\.dropbox\.com|figma\.com|www\.figma\.com)/[^\s)\]>]+",
+        text or "",
+        re.IGNORECASE,
+    ):
+        _add(m.group(0))
+
+    for m in re.finditer(
+        r"\b([A-Za-z0-9_\- .()]+\.(?:pdf|docx?|pptx?|xlsx?|zip|fig|ai|psd))\b",
+        text or "",
+        re.IGNORECASE,
+    ):
+        _add(m.group(1))
+
+    if re.search(r"\b(?:attachments?|attached\s+file|see\s+attached|reference\s+file)\b", text or "", re.IGNORECASE) and not found:
+        _add("Attachment mentioned in job post (link/file not listed in pasted text)")
+
+    return found
+
+
+def _extract_attachment_context_for_gemini(attachments_raw: str, description: str) -> str:
+    combined = f"{attachments_raw}\n{description}"
+    urls = re.findall(r"https?://[^\s)\]>'\"]+", combined)
+    notes: list[str] = []
+    if attachments_raw.strip():
+        notes.append(f"Listed Attachments: {attachments_raw.strip()}")
+
+    for raw_url in urls[:4]:
+        clean_url = raw_url.rstrip(".,;)")
+        try:
+            req = Request(clean_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urlopen(req, timeout=8) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                raw_bytes = resp.read(300_000)
+
+            if "text/plain" in ctype or "text/csv" in ctype or "application/json" in ctype:
+                snippet = raw_bytes.decode("utf-8", errors="ignore").strip()[:2500]
+                if snippet:
+                    notes.append(f"Content from {clean_url}:\n{snippet}")
+            elif "text/html" in ctype:
+                html_str = raw_bytes.decode("utf-8", errors="ignore")
+                plain = re.sub(r"<[^>]+>", " ", html_str)
+                plain = re.sub(r"\s+", " ", html.unescape(plain)).strip()[:2000]
+                if plain:
+                    notes.append(f"Page text from {clean_url}:\n{plain}")
+            elif clean_url.lower().endswith(".docx") or "wordprocessingml" in ctype:
+                with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                    if "word/document.xml" in zf.namelist():
+                        xml_data = zf.read("word/document.xml").decode("utf-8", errors="ignore")
+                        doc_txt = re.sub(r"<[^>]+>", " ", xml_data)
+                        doc_txt = re.sub(r"\s+", " ", html.unescape(doc_txt)).strip()[:2500]
+                        if doc_txt:
+                            notes.append(f"DOCX text from {clean_url}:\n{doc_txt}")
+        except Exception:
+            notes.append(f"Attachment reference to review carefully: {clean_url}")
+
+    return "\n\n".join(notes)
 
 
 def _extract_job_url(block: str, title: str) -> str:
@@ -362,21 +534,34 @@ def _make_job_id(job: dict[str, Any], index: int = 0) -> str:
 
 
 def _normalize_job_record(raw: dict[str, Any], idx: int = 0) -> dict[str, Any]:
+    title = str(raw.get("title") or "").strip()
+    desc = re.sub(r"\s+", " ", html.unescape(str(raw.get("description") or ""))).strip()
+    combined_text = f"{title} {desc}"
+
     hourly_val = _parse_float(raw.get("hourly_rate"))
+    hourly_max_val = _parse_float(raw.get("hourly_rate_max"))
+    if hourly_val is None or (hourly_max_val is None and re.search(r"\$\s*\d+(?:\.\d+)?\s*(?:to|-|–|—)\s*\$?\s*\d+", combined_text)):
+        parsed_min, parsed_max = _extract_hourly_range(combined_text)
+        if hourly_val is None:
+            hourly_val = parsed_min
+        if hourly_max_val is None:
+            hourly_max_val = parsed_max
+
     budget_val = _parse_float(raw.get("budget"))
     job_type = str(raw.get("job_type") or "").strip().lower()
     if job_type not in {"hourly", "fixed"}:
         job_type = "hourly" if hourly_val is not None else "fixed"
 
+    weekly_hours = str(raw.get("weekly_hours") or "").strip() or _extract_weekly_hours(combined_text)
+    attachments_str = _stringify_value(raw.get("attachments")) or " | ".join(_extract_attachments_info(combined_text))
+
     posted_label = str(raw.get("posted_label") or "").strip() or "Not specified"
     posted_mins = _parse_posted_minutes({**raw, "posted_label": posted_label})
 
-    title = str(raw.get("title") or "").strip()
-    desc = re.sub(r"\s+", " ", html.unescape(str(raw.get("description") or ""))).strip()
-    job_url = str(raw.get("job_url") or "").strip() or _extract_job_url(f"{title} {desc}", title)
-    budget_display = str(raw.get("budget_display") or "").strip() or _format_budget_display(
-        job_type, budget_val, hourly_val
-    )
+    job_url = str(raw.get("job_url") or "").strip() or _extract_job_url(combined_text, title)
+    budget_display = str(raw.get("budget_display") or "").strip()
+    if not budget_display or budget_display == "Not specified":
+        budget_display = _format_budget_display(job_type, budget_val, hourly_val, hourly_max_val, weekly_hours)
 
     return {
         "id": _make_job_id(raw, idx),
@@ -384,10 +569,13 @@ def _normalize_job_record(raw: dict[str, Any], idx: int = 0) -> dict[str, Any]:
         "title": title,
         "description": desc,
         "budget_display": budget_display,
+        "weekly_hours": weekly_hours,
+        "attachments": attachments_str,
         "job_url": job_url,
         "job_type": job_type,
         "budget": budget_val,
         "hourly_rate": hourly_val,
+        "hourly_rate_max": hourly_max_val,
         "client_spend": _parse_spend_usd(raw.get("client_spend")),
         "proposals": str(raw.get("proposals") or "Not specified").strip(),
         "location": str(raw.get("location") or "Not specified").strip(),
@@ -444,10 +632,13 @@ def save_jobs(jobs: list[dict[str, Any]]) -> None:
             job.get("title", ""),
             job.get("description", ""),
             job.get("budget_display", ""),
+            job.get("weekly_hours", ""),
+            job.get("attachments", ""),
             job.get("job_url", ""),
             job.get("job_type", ""),
             job.get("budget") if job.get("budget") is not None else "",
             job.get("hourly_rate") if job.get("hourly_rate") is not None else "",
+            job.get("hourly_rate_max") if job.get("hourly_rate_max") is not None else "",
             job.get("client_spend", 0.0),
             job.get("proposals", "Not specified"),
             job.get("location", "Not specified"),
@@ -570,23 +761,24 @@ def filter_and_sort_jobs(jobs: list[dict[str, Any]], cfg: dict[str, str]) -> lis
     matched: list[dict[str, Any]] = []
     for idx, job in enumerate(jobs):
         norm = _normalize_job_record(job, idx)
-        haystack = f"{norm['title']} {norm['description']}".lower()
+        haystack = f"{norm['title']} {norm['description']} {norm['attachments']}".lower()
 
         if inc_terms and not any(term in haystack for term in inc_terms):
             continue
         if exc_terms and any(term in haystack for term in exc_terms):
             continue
 
-        hourly_val = norm["hourly_rate"]
+        hourly_low = norm["hourly_rate"]
+        hourly_high = norm["hourly_rate_max"] if norm["hourly_rate_max"] is not None else hourly_low
         budget_val = norm["budget"]
-        is_hourly = hourly_val is not None or norm["job_type"] == "hourly"
+        is_hourly = hourly_low is not None or norm["job_type"] == "hourly"
         is_fixed = budget_val is not None and not is_hourly
 
         if is_hourly and (min_rate is not None or max_rate is not None):
-            if hourly_val is not None:
-                if min_rate is not None and hourly_val < min_rate:
+            if hourly_low is not None and hourly_high is not None:
+                if min_rate is not None and hourly_high < min_rate:
                     continue
-                if max_rate is not None and hourly_val > max_rate:
+                if max_rate is not None and hourly_low > max_rate:
                     continue
         elif is_fixed and (min_budget is not None or max_budget is not None):
             if budget_val is not None:
@@ -648,8 +840,8 @@ def parse_bulk_jobs_text(bulk_text: str, bulk_html: str = "", category: str = ""
     if not blocks:
         return []
 
-    html_links = _extract_html_job_links(bulk_html)
-    used_html_urls: set[str] = set()
+    job_links, all_links = _extract_html_links(bulk_html)
+    used_job_urls: set[str] = set()
 
     noise_lines = {
         "apply now",
@@ -706,16 +898,10 @@ def parse_bulk_jobs_text(bulk_text: str, bulk_html: str = "", category: str = ""
             title = lines[0][:160]
 
         desc = re.sub(r"\s+", " ", " ".join(desc_lines) if desc_lines else title).strip()
-        job_url = _match_url_from_html_links(title, html_links, used_html_urls) or _extract_job_url(block, title)
+        job_url = _match_url_from_html_links(title, job_links, used_job_urls) or _extract_job_url(block, title)
 
-        hourly_rate = None
-        hourly_match = re.search(
-            r"(?:Hourly\s*:\s*\$\s*(\d+(?:\.\d+)?))|(?:\$\s*(\d+(?:\.\d+)?)\s*/\s*hr)",
-            block,
-            re.IGNORECASE,
-        )
-        if hourly_match:
-            hourly_rate = _parse_float(hourly_match.group(1) or hourly_match.group(2))
+        weekly_hours = _extract_weekly_hours(block)
+        hourly_rate, hourly_rate_max = _extract_hourly_range(block)
 
         budget = None
         if hourly_rate is None:
@@ -754,18 +940,22 @@ def parse_bulk_jobs_text(bulk_text: str, bulk_html: str = "", category: str = ""
         )
         location = loc_match.group(1).strip() if loc_match else "Not specified"
 
-        job_type = "hourly" if (hourly_rate is not None or re.search(r"\bhourly\b", block, re.IGNORECASE)) else "fixed"
-        budget_display = _format_budget_display(job_type, budget, hourly_rate)
+        job_type = "hourly" if (hourly_rate is not None or bool(weekly_hours) or re.search(r"\bhourly\b", block, re.IGNORECASE)) else "fixed"
+        budget_display = _format_budget_display(job_type, budget, hourly_rate, hourly_rate_max, weekly_hours)
+        attachments_list = _extract_attachments_info(block, html_links=all_links)
 
         candidate = {
             "category": category,
             "title": title,
             "description": desc,
             "budget_display": budget_display,
+            "weekly_hours": weekly_hours,
+            "attachments": " | ".join(attachments_list),
             "job_url": job_url,
             "job_type": job_type,
             "budget": budget,
             "hourly_rate": hourly_rate,
+            "hourly_rate_max": hourly_rate_max,
             "client_spend": client_spend,
             "proposals": proposals,
             "location": location,
@@ -803,7 +993,19 @@ def replace_active_batch_jobs(bulk_text: str, bulk_html: str = "", category: str
         if jid not in existing_by_id:
             existing_by_id[jid] = norm
         else:
-            for field in ("category", "title", "description", "budget_display", "job_url", "job_type", "budget", "hourly_rate"):
+            for field in (
+                "category",
+                "title",
+                "description",
+                "budget_display",
+                "weekly_hours",
+                "attachments",
+                "job_url",
+                "job_type",
+                "budget",
+                "hourly_rate",
+                "hourly_rate_max",
+            ):
                 if norm.get(field) not in (None, ""):
                     existing_by_id[jid][field] = norm[field]
 
@@ -831,12 +1033,23 @@ def generate_proposal_text(job: dict[str, Any], category_label: str = "") -> str
         raise RuntimeError("google-genai is not installed. Run: pip install --upgrade google-genai")
 
     examples_text = _load_proposal_examples()
+    attachment_context = _extract_attachment_context_for_gemini(
+        str(job.get("attachments") or ""),
+        str(job.get("description") or ""),
+    )
+
     prompt = (
         f"Category Focus: {category_label or job.get('category') or 'Design'}\n"
         f"Job Title: {job.get('title', 'Not specified')}\n"
-        f"Budget: {job.get('budget_display', 'Not specified')}\n"
+        f"Budget / Rate & Weekly Commitment: {job.get('budget_display', 'Not specified')}\n"
         f"Job Link: {job.get('job_url', '')}\n"
-        f"Job Description: {job.get('description', '')}\n\n"
+        f"Job Description: {job.get('description', '')}\n"
+    )
+    if attachment_context:
+        prompt += f"\nAttachments & Reference Details:\n{attachment_context}\n"
+
+    prompt += (
+        "\nCarefully review the job description AND any attachments/reference details above so your response addresses what the client is asking for. "
         "Write a concise, client-ready Upwork proposal tailored to this exact job and design category. "
         "Include 2 short bullet points on execution approach and a clear call to action."
     )
@@ -848,7 +1061,7 @@ def generate_proposal_text(job: dict[str, Any], category_label: str = "") -> str
         model=GEMINI_MODEL_ID,
         contents=prompt,
         config=types.GenerateContentConfig(
-            system_instruction="You are a senior designer writing clear, concise, high-converting Upwork proposals.",
+            system_instruction="You are a senior designer reviewing job scopes and attachments to write clear, concise, high-converting Upwork proposals.",
         ),
     )
     return (response.text or "").strip()
@@ -1073,11 +1286,12 @@ HOME_TEMPLATE = """
       padding: 14px; border-bottom: 1px solid var(--border-subtle); vertical-align: top;
     }
     .col-desc { min-width: 340px; max-width: 560px; }
-    .col-budget { min-width: 130px; font-weight: 600; white-space: nowrap; }
+    .col-budget { min-width: 170px; font-weight: 600; }
     .col-link { min-width: 105px; white-space: nowrap; }
-    .col-proposal { min-width: 170px; }
+    .col-proposal { min-width: 190px; }
     .job-title { font-weight: 700; font-size: 14px; color: var(--text-primary); margin-bottom: 4px; }
     .job-desc { color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
+    .attach-note { margin-top: 6px; font-size: 11.5px; color: var(--text-muted); word-break: break-all; }
     .proposal-box {
       margin-top: 10px; background: var(--bg-surface); border: 1px solid var(--border-strong);
       border-radius: 8px; padding: 10px 12px; white-space: pre-wrap; font-size: 12.5px; color: var(--text-primary);
@@ -1099,7 +1313,7 @@ HOME_TEMPLATE = """
     <div class="header">
       <div>
         <h2>Upwork Design Studio Filter — {{ active_category_label }}</h2>
-        <p>Select a category on the left to load budget-tuned filters, paste Upwork jobs, and generate proposals row by row.</p>
+        <p>Select a category on the left, review hourly ranges &amp; weekly hours, and generate proposals using job scope + attachments.</p>
       </div>
       <div>
         <a class="btn-nav" href="{{ url_for('download_excel_route') }}">Download Excel</a>
@@ -1199,7 +1413,7 @@ HOME_TEMPLATE = """
             ></div>
             <input type="hidden" id="bulk_text_input" name="bulk_text" />
             <input type="hidden" id="bulk_html_input" name="bulk_html" />
-            <div id="link_detect_hint" class="hint">Hyperlinks are preserved automatically when pasted from Chrome.</div>
+            <div id="link_detect_hint" class="hint">Hyperlinks and attachment links are preserved automatically when pasted from Chrome.</div>
           </div>
           <button class="btn-dark-full" type="submit">Load &amp; Filter Jobs</button>
           {% if bulk_msg %}
@@ -1257,6 +1471,9 @@ HOME_TEMPLATE = """
                   <td class="col-desc">
                     <div class="job-title">{{ job.title }}</div>
                     <div class="job-desc">{{ job.description }}</div>
+                    {% if job.attachments %}
+                      <div class="attach-note"><strong>Attachments:</strong> {{ job.attachments }}</div>
+                    {% endif %}
                   </td>
                   <td class="col-budget">{{ job.budget_display }}</td>
                   <td class="col-link">
